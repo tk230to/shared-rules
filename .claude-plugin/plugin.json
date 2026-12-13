@@ -1,0 +1,4 @@
+{
+  "name": "common",
+  "description": "全プロジェクト共通のスキルと hook（ゲート・質問前・利用者確認・issue 点検）"
+}

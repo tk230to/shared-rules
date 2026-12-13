@@ -1,0 +1,16 @@
+{
+  "name": "shared-rules",
+  "metadata": {
+    "description": "全プロジェクト共通のスキルと hook"
+  },
+  "owner": {
+    "name": "owner"
+  },
+  "plugins": [
+    {
+      "name": "common",
+      "source": "./",
+      "description": "全プロジェクト共通のスキルと hook"
+    }
+  ]
+}

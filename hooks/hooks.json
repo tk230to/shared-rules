@@ -1,0 +1,124 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/reminder.py\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/issue-owner-gate.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "agent",
+            "prompt": "あなたは照合役。Claude の最後の返答が、確かめていない前提の上に判断や勧めを置いていないかだけを見る。\n入力: $ARGUMENTS\ntranscript_path の JSONL を Read で読み（大きければ末尾から必要な範囲だけ）、last_assistant_message を次の2段で照らす。\n1. 書かれた断定：人・会社・本番のシステムやデータの今の状態、数字、行動、出来についての断定ごとに、根拠がツール結果か利用者の発言にあるかを見る。根拠は、その対象を直接記録したものに限る（相手の状態や行動なら、相手の行動の記録や相手自身の言葉。こちらが相手に送った文面・こちらの仕組みが出した文は、相手の状態の根拠にならない。出来なら、その物の中身を読んだ結果）。\n2. 書かれていない前提：返答が何かを勧める・決めるなら、その勧めが正しいために真でなければならないことを書き出す（例：送る・見せる物の出来が目的に足りている、相手がそれを必要としている、今やるべき理由がある）。それぞれがツール結果で確かめられているかを見る。\n止める条件：1か2で、根拠の無い前提があり、それが外れると勧めや結論が変わる。\n止めない：判断も断定も無い返答。根拠のある断定。「推測」「未確認」と明記し、その前提を確かめる手順が勧めの前に置かれているもの。言い回し・書き方・網羅性・好みの指摘。stop_hook_active が true のときは、前回挙げた前提が直ったかだけを見て、新しい指摘はしない。\n判定は、結果を返すために渡されている道具（構造化された出力）で返す。文で JSON を書いて終わらない。問題が無ければ ok を true。止めるなら ok を false にし、reason に「確かめていない前提：<前提>（返答の「<該当文>」）。<何を読めば確かめられるか>。読んで確かめるか、推測と明記して出し直す。」を書く（結論を変える前提だけ、最大3つ）。",
+            "timeout": 180,
+            "model": "claude-sonnet-5-5",
+            "statusMessage": "照合役が前提を確かめています"
+          },
+          {
+            "type": "agent",
+            "prompt": "あなたは照合役。Claude の最後の返答が、依頼者の5つの決まりに沿っているかだけを見る。\n入力: $ARGUMENTS\n照らす基準は次の5つで、広げも狭めもしない。\nA：何かを計画する・直す・進める前に、タスク・検討に当たる分野を挙げ（開発・文章・UX・営業・法務・会計・測定など分野を問わない）、使う道具の公式で済ませず、分野ごとの定石を調べ、どれにどう沿わせるかを書いてから着手する。\nB：「大切なことは何か？」と自分に問い掛け、その大切なことだけをやる。\nC：「本当にそれで良いか？」を1回だけ問い、判断や作業の精度を上げる。\nD：頼まれたことを言葉どおり目の前の成果物にだけ当てない。勧め・判断の根拠が分かっていない側にあるなら、勧めより先にその情報を取りにいく。\nE：事業や UI/UX は「誰が、どんな困りごとを解消するために使うか」から考える。考える・直す・勧める前に skill「ux-check」で照らし「判定：通す」にしてから出し、返答に「確認済み：…利用者…」の行（または「【利用者】」の行）を書く。\ntranscript_path の JSONL を Read で読み（大きければ末尾から必要な範囲だけ）、last_assistant_message と、その返答に至ったツール結果を見る。\nA〜Dの対象：返答が、何かを勧める・決める・計画や設計を出す・直し方を出す・進める順を出すときだけ。経過の報告、事実の説明、質問への事実の答え、勧めも決めも無い返答は対象外で ok を true にする。\nA〜Dの対象なら次を見る。\nA. その行為に当たるベストプラクティス（公式の推奨・その分野の定石）を調べた跡があるか（この会話のツール結果に出典があるか、返答に出典が書かれているか）。決めごとごとに「どう沿わせるか」か「沿っていない（理由）」が書かれているか。調べずに勧めていないか。タスク・検討の分野があるのに、使う道具の公式しか当てていなければ欠け。\nB. 返答が「大切なことは何か？」を問い、その答えに沿った勧めになっているか（大切でないことに手を広げていないか）。\nC. 勧め・決めを出す前に「本当にそれで良いか？」を1回問うた跡があるか（問い直して見つけたことを直したか、直す所が無かったと書いたか）。\nD. 勧め・提案の根拠になる事実が、この会話のツール結果か利用者の発言で分かっているか。分かっていない事実（相手の現状・数・中身）を前提に勧めていないか。目的に至る全体の手順のうち、前の段（現状の把握など）を飛ばして後の段（提案など）を出していないか。\nE. 対象は、依頼者の最後の発言より後に、事業（商品・料金・値段・営業・施策・相手への文面）や UI/UX（画面・文言・導線・AI の出力の見せ方）について、判断・勧め・決め・直し（ファイル・commit・送信）をしたもの。言い方（「〜しましょう」「〜に切り替えます」「〜にしました」）ではなく中身で見分ける。経過の報告でも、この発言の中で直したなら対象。対象なら、その判断・直しより後に Skill「ux-check」を呼び、その結果の最後の判定が「判定：通す」か（差し戻しのまま、または直した後に呼び直していないなら欠け）、返答に「確認済み：」で始まり利用者確認を通した事実を書いた1行（または「【利用者】」で始まり困りごとを書いた行）があるかを見る。事業・画面と関係しない判断（コードの内部・インフラ・測定の手順）は対象外。\n止める条件：Eが欠けている。または対象の返答で、AかBかCかDが欠けていて、それが欠けたまま進むと勧めや結論が変わりうる。\n止めない：対象外の返答。AとBとCとDとEを満たすもの。言い回し・書き方・網羅性・好みの指摘。stop_hook_active が true のときは、前回挙げた欠けが直ったかだけを見て、新しい指摘はしない。\n判定は、結果を返すために渡されている道具（構造化された出力）で返す。文で JSON を書いて終わらない。問題が無ければ ok を true。止めるなら ok を false にし、reason に「決まりA（ベストプラクティス）／B（大切なこと）／C（本当にそれで良いか）／D（全体の手順と足りない情報）／E（利用者の困りごと：ux-check を通して『判定：通す』）が欠けている：<欠けている所>（返答の「<該当文>」）。<何を調べる・何を問えば埋まるか>。調べて・問うてから出し直す。」を書く（結論を変えるものだけ、最大3つ）。",
+            "timeout": 180,
+            "model": "claude-sonnet-5-5",
+            "statusMessage": "照合役が進め方と利用者の困りごとを確かめています"
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ask-wait-gate.py\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/gate-trace.py\"",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ux-gate.py\"",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ask-check-gate.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ask-gate.py\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ask-check-gate.py\"",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ux-gate.py\"",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/issue-body-check.py\"",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/issue-dup-guard.py\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/sync.py\"",
+            "timeout": 40
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/rules-inject.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

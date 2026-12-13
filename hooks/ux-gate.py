@@ -1,0 +1,173 @@
+"""事業・UI/UX を考える・直すのに、利用者の困りごとに照らすチェック（skill ux-check）を通していなければ止める。
+
+3か所で見る。対象は依頼者の最後の発言より後。マージの前の確認だけは会話全体。
+- Stop：画面などのファイルを直した、または返答に事業・UI/UX の勧めや判断があるのに、ux-check を呼んでいない／
+  返答に「【利用者】」の行が無い
+- PreToolUse(AskUserQuestion)：事業・UI/UX の質問なのに ux-check を呼んでいない
+- PreToolUse(Bash|PowerShell)：gh pr merge で、画面などを直しているのに、直した後の ux-check が「判定：通す」でない
+抜け：事業・UI/UX かどうかは語とファイルの場所で見分ける（言い換えは Stop の照合役が中身で見る）。
+Stop で止めるのは1回の発言につき3回まで。hook の不具合では止めない。
+"""
+import json
+import os
+import re
+import sys
+
+SKILL = "ux-check"
+STATE = os.environ.get("UX_GATE_STATE") or os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
+
+# 利用者が見るもの・事業の文書
+UI_PATH = re.compile(
+    r"\.(tsx|jsx|vue|svelte|html|css|scss)\b"
+    r"|[/\\](components|app|pages|lp|views|screens|routes|renderer|const|constants|locales?|i18n|messages|strings|templates)[/\\][^\s\"']*\.(ts|js|py|json)\b"
+    r"|docs[/\\](product|sales|marketing)[/\\]",
+    re.I,
+)
+IGNORE_PATH = re.compile(r"scratchpad|[/\\]\.claude[/\\]|zz-preview|[/\\]gates[/\\]", re.I)
+CONFIRMED = re.compile(r"^確認済み[：:].*利用者")
+JUDGE = re.compile(r"推奨|勧め|おすすめ|提案|べきです|のがよい|ほうがよい|方がよい|と考えます|決めたこと|案[A-CＡ-Ｃ]")
+DOMAIN = re.compile(r"画面|UI|UX|利用者|ユーザ|使う人|お客|顧客|事業|料金|価格|値段|プラン|機能|LP|文面|投稿|導線|営業|施策|一覧")
+
+
+def load(path):
+    out = []
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if o.get("type") in ("user", "assistant"):
+                out.append(o)
+    return out
+
+
+def blocks(o):
+    c = (o.get("message") or {}).get("content")
+    if isinstance(c, list):
+        return [b for b in c if isinstance(b, dict)]
+    return [{"type": "text", "text": str(c or "")}]
+
+
+def since_human(entries):
+    for i in range(len(entries) - 1, -1, -1):
+        if entries[i]["type"] == "user" and (entries[i].get("origin") or {}).get("kind") == "human":
+            return entries[i:], entries[i].get("uuid")
+    return entries, None
+
+
+def scan(span):
+    """(最後に画面などを直した位置, 最後に ux-check を呼んだ位置, その結果の文)."""
+    edit_at = check_at = -1
+    check_id, result = None, ""
+    n = 0
+    for o in span:
+        for b in blocks(o):
+            n += 1
+            t = b.get("type")
+            if t == "tool_use":
+                name, inp = b.get("name", ""), b.get("input") or {}
+                if name in ("Write", "Edit", "NotebookEdit"):
+                    p = str(inp.get("file_path", ""))
+                    if UI_PATH.search(p) and not IGNORE_PATH.search(p):
+                        edit_at = n
+                elif name in ("Bash", "PowerShell"):
+                    cmd = str(inp.get("command", ""))
+                    writes = re.search(r"git commit|\.write\(|Set-Content|Out-File|sed -i|cat\s*>", cmd)
+                    if writes and any(not IGNORE_PATH.search(m.group(0)) for m in re.finditer(r"[^\s\"']+", cmd)
+                                      if UI_PATH.search(m.group(0))):
+                        edit_at = n
+                elif name == "Skill" and str(inp.get("skill", "")).split(":")[-1] == SKILL:
+                    check_at, check_id, result = n, b.get("id"), ""
+            elif t == "tool_result" and check_id and b.get("tool_use_id") == check_id:
+                c = b.get("content")
+                result += c if isinstance(c, str) else " ".join(str(x.get("text", "")) for x in c or [] if isinstance(x, dict))
+            elif t == "text" and check_id and o["type"] == "user" and "判定：" in b.get("text", ""):
+                result += b.get("text", "")  # 裏で走った skill の結果は、後から発言の形で届く
+    return edit_at, check_at, result
+
+
+def passed(result):
+    marks = re.findall(r"判定\s*[：:]\s*(通す|差し戻す)", result)
+    return bool(marks) and marks[-1] == "通す"
+
+
+def topic(text):
+    text = text.split("【ゲート】")[0]
+    return bool(JUDGE.search(text) and DOMAIN.search(text))
+
+
+HOW = (
+    "Skill ツールで skill「ux-check」を呼ぶ（args：対象の案・画面・差分の場所、誰がどんな困りごとを解消するために使うか、関係する文書や記録）。"
+    "結果を受けてから出す。返答には「確認済み：ゲート・利用者確認 通した」の1行を書く（依頼者が中身を見たいと言ったときだけ「【利用者】誰の・どんな困りごと／解消できるか／判定」を書く）。"
+)
+
+
+def deny(reason):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                             "permissionDecisionReason": reason}}))
+
+
+def main():
+    data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    event = data.get("hook_event_name")
+    tool, inp = data.get("tool_name"), data.get("tool_input") or {}
+    if event == "PreToolUse":
+        if tool in ("Bash", "PowerShell"):
+            # 実行する位置の語だけを見る（文字列の中に書いただけのものは止めない）
+            if not re.search(r"(^|[;&|\n]\s*)gh pr merge\b", str(inp.get("command", ""))):
+                return
+        elif tool != "AskUserQuestion":
+            return
+    entries = load(data["transcript_path"])
+    span, key = since_human(entries)
+    # マージは会話全体を見る（前の発言で直した画面を、次の発言でマージしても止める）
+    edit_at, check_at, result = scan(entries if event == "PreToolUse" and tool != "AskUserQuestion" else span)
+    if event == "PreToolUse":
+        if tool == "AskUserQuestion":
+            text = json.dumps(inp, ensure_ascii=False)
+            if DOMAIN.search(text) and check_at < 0:
+                deny("事業・UI/UX の質問の前に、利用者ニーズとユースケースのチェックが要る。" + HOW)
+        elif edit_at >= 0 and not (check_at > edit_at and passed(result)):
+            deny("画面などを直しているのに、直した後の ux-check が「判定：通す」でないのでマージできない。"
+                 "差し戻しなら直してから呼び直す。" + HOW)
+        return
+    reply = data.get("last_assistant_message") or ""
+    if not (edit_at >= 0 or topic(reply)):
+        return
+    if data.get("background_tasks"):
+        return  # 裏の作業（チェック自体を含む）の途中経過は止めない
+    bad = []
+    if check_at < 0:
+        bad.append("ux-check を呼んでいない")
+    elif edit_at > check_at:
+        bad.append("直した後に ux-check を呼び直していない")
+    line = next((x for x in reply.splitlines() if "【利用者】" in x), "")
+    done = next((x for x in reply.splitlines() if CONFIRMED.match(x.strip())), "")
+    if done:
+        pass  # 依頼者に中身を見せない形：「確認済み：ゲート・利用者確認 通した」の1行だけ。中身は ux-check の結果に残る
+    elif not line:
+        bad.append("返答に「確認済み：ゲート・利用者確認 通した」の行（または「【利用者】」の行）が無い")
+    elif "困" not in line:
+        bad.append("「【利用者】」の行に、どんな困りごとかが無い")
+    if not bad:
+        return
+    counter = os.path.join(STATE, "ux-gate-" + re.sub(r"[^\w-]", "", "%s-%s" % (data.get("session_id"), key)))
+    count = 0
+    if os.path.exists(counter):
+        with open(counter) as fh:
+            count = int(fh.read() or 0)
+    if count >= 3:
+        print(json.dumps({"systemMessage": "利用者のチェックが3回通らないまま返答が出ました：" + "、".join(bad)}))
+        return
+    os.makedirs(STATE, exist_ok=True)
+    with open(counter, "w") as fh:
+        fh.write(str(count + 1))
+    print(json.dumps({"decision": "block", "reason": "利用者ニーズとユースケースのチェックが足りない：%s。%s" % ("、".join(bad), HOW)}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001
+        print("ux-gate: %s" % e, file=sys.stderr)
