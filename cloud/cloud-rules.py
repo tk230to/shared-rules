@@ -15,6 +15,5 @@ except Exception as e:
 if msg:
     ctx = "最初の返答で依頼者に次を知らせる：" + "／".join(msg) + "\n" + ctx
 out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}
-if msg:
-    out["systemMessage"] = "／".join(msg)
+out["systemMessage"] = "／".join(msg) if msg else "共通の決まり（版 %s）を取得しました" % d
 sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
