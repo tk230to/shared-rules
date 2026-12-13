@@ -21,7 +21,7 @@ def already_imported():
 
 
 def main():
-    if already_imported():
+    if already_imported() or os.path.exists(os.path.join(HOME, "cloud-rules.py")):
         return 0
     try:
         with open(RULES, encoding="utf-8") as fh:

@@ -94,6 +94,11 @@
             "type": "command",
             "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/issue-dup-guard.py\"",
             "timeout": 60
+          },
+          {
+            "type": "command",
+            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/shared-push-check.py\"",
+            "timeout": 10
           }
         ]
       }
