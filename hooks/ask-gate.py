@@ -169,11 +169,17 @@ def main() -> int:
         lack = [w for w in BODY_WORDS if w not in body] if body is not None else []
         if not lack:
             break
+    # 質問の呼び出しと同じ発言に書いた本文は、記録に残らない（2026-12-19 確認：ツールを呼ぶ発言の本文ブロックは、その発言の間は
+    # transcript に出ない）。本文が見えないことで質問を止めないよう、質問の中身（質問文・選択肢）にある語は数える。
+    # 「結論」は最終返答の形（stop hook）、「【ゲート】」は上で確かめた証跡の節が持つので、ここでは本文に求めない
+    if lack:
+        dialog = json.dumps((data.get("tool_input") or {}).get("questions") or [], ensure_ascii=False)
+        lack = [w for w in lack if w not in dialog and w not in ("結論", "【ゲート】")]
     log(sid, "tool_use=%s body=%s lack=%s" % (data.get("tool_use_id"), "読めない" if body is None else "%d字" % len(body),
                                              ",".join(lack) or "-"))
     if body is not None:
         if lack:
-            return deny("ダイアログの前の本文に、" + "・".join(lack) + " が無い。本文に ①結論 ②理由（事実→だから→この案）"
+            return deny("ダイアログの前の本文か質問の中に、" + "・".join(lack) + " が無い（ツールを呼ぶ同じ発言の本文は記録に出ないので、質問文か選択肢の説明に書けば足りる）。本文に ①結論 ②理由（事実→だから→この案）"
                         "③具体案と比較（表）④【ゲート】の4行（裏取り・前提・問い直し／定石＋URL／相手目線／重複・既存）を書いてから聞く。")
     questions = [q for q in ((data.get("tool_input") or {}).get("questions") or []) if isinstance(q, dict)]
     for q in questions:

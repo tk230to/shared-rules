@@ -6,7 +6,8 @@
 - PreToolUse(AskUserQuestion)：事業・UI/UX の質問なのに ux-check を呼んでいない
 - PreToolUse(Bash|PowerShell)：gh pr merge で、画面などを直しているのに、直した後の ux-check が「判定：通す」でない
 抜け：事業・UI/UX かどうかは語とファイルの場所で見分ける（言い換えは Stop の照合役が中身で見る）。
-Stop で止めるのは1回の発言につき3回まで。hook の不具合では止めない。
+送る文は、ask-check のまとめ点検（結果に「まとめて点検：」の行）を ux-check の代わりと数える（#5）。
+Stop で止めるのは1回の発言につき2回まで（2回で通らなければ依頼者のレビューに回す。#5）。hook の不具合では止めない。
 """
 import json
 import os
@@ -24,7 +25,8 @@ UI_PATH = re.compile(
     re.I,
 )
 IGNORE_PATH = re.compile(r"scratchpad|[/\\]\.claude[/\\]|zz-preview|[/\\]gates[/\\]", re.I)
-CONFIRMED = re.compile(r"^確認済み[：:].*利用者")
+CONFIRMED = re.compile(r"^確認済み[：:].*利用者|^利用者確認[：:].*2回")
+MERGED = "まとめて点検"  # ask-check が送る文を読み手・困りごとまでまとめて見た印
 JUDGE = re.compile(r"推奨|勧め|おすすめ|提案|べきです|のがよい|ほうがよい|方がよい|と考えます|決めたこと|案[A-CＡ-Ｃ]")
 DOMAIN = re.compile(r"画面|UI|UX|利用者|ユーザ|使う人|お客|顧客|事業|料金|価格|値段|プラン|機能|LP|文面|投稿|導線|営業|施策|一覧")
 
@@ -58,8 +60,8 @@ def since_human(entries):
 
 def scan(span):
     """(最後に画面などを直した位置, 最後に ux-check を呼んだ位置, その結果の文)."""
-    edit_at = check_at = -1
-    check_id, result = None, ""
+    edit_at = check_at = ask_at = -1
+    check_id, result, ask_id, ask_result = None, "", None, ""
     n = 0
     for o in span:
         for b in blocks(o):
@@ -67,6 +69,8 @@ def scan(span):
             t = b.get("type")
             if t == "tool_use":
                 name, inp = b.get("name", ""), b.get("input") or {}
+                if name == "Skill" and str(inp.get("skill", "")).split(":")[-1] == "ask-check":
+                    ask_at, ask_id, ask_result = n, b.get("id"), ""
                 if name in ("Write", "Edit", "NotebookEdit"):
                     p = str(inp.get("file_path", ""))
                     if UI_PATH.search(p) and not IGNORE_PATH.search(p):
@@ -79,11 +83,21 @@ def scan(span):
                         edit_at = n
                 elif name == "Skill" and str(inp.get("skill", "")).split(":")[-1] == SKILL:
                     check_at, check_id, result = n, b.get("id"), ""
-            elif t == "tool_result" and check_id and b.get("tool_use_id") == check_id:
+            elif t == "tool_result" and b.get("tool_use_id") in (check_id, ask_id):
                 c = b.get("content")
-                result += c if isinstance(c, str) else " ".join(str(x.get("text", "")) for x in c or [] if isinstance(x, dict))
-            elif t == "text" and check_id and o["type"] == "user" and "判定：" in b.get("text", ""):
-                result += b.get("text", "")  # 裏で走った skill の結果は、後から発言の形で届く
+                c = c if isinstance(c, str) else " ".join(str(x.get("text", "")) for x in c or [] if isinstance(x, dict))
+                if b.get("tool_use_id") == check_id:
+                    result += c
+                else:
+                    ask_result += c
+            elif t == "text" and o["type"] == "user" and "判定：" in b.get("text", ""):
+                # 裏で走った skill の結果は、後から発言の形で届く（後に呼んだ方の結果とみなす）
+                if ask_id and ask_at > check_at:
+                    ask_result += b.get("text", "")
+                elif check_id:
+                    result += b.get("text", "")
+    if ask_at > check_at and MERGED in ask_result:
+        return edit_at, ask_at, ask_result
     return edit_at, check_at, result
 
 
@@ -157,8 +171,8 @@ def main():
     if os.path.exists(counter):
         with open(counter) as fh:
             count = int(fh.read() or 0)
-    if count >= 3:
-        print(json.dumps({"systemMessage": "利用者のチェックが3回通らないまま返答が出ました：" + "、".join(bad)}))
+    if count >= 2:
+        print(json.dumps({"systemMessage": "利用者のチェックが2回通らないまま返答が出ました（残りは依頼者のレビューへ）：" + "、".join(bad)}))
         return
     os.makedirs(STATE, exist_ok=True)
     with open(counter, "w") as fh:

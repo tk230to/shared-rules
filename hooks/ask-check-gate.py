@@ -5,7 +5,7 @@
 - Stop：相手に出す問い・依頼を書いた（送信文・返信文・依頼文・工程表のファイル、Claude Docs の確認事項）のに、
   書いた後の ask-check が「判定：通す」でない
 抜け：これ以外の場所・名前で書く、チャットやメールへ直接送る、は見分けられない。
-Stop で止めるのは1回の発言につき3回まで。hook の不具合では止めない。
+Stop で止めるのは1回の発言につき2回まで（2回で通らなければ依頼者のレビューに回す。#5）。hook の不具合では止めない。
 """
 import json
 import os
@@ -93,8 +93,10 @@ def passed(result):
 
 HOW = (
     "Skill ツールで skill「ask-check」を呼ぶ（args：出す問い・依頼の全文、誰が誰に出すか、"
-    "関係する記録＝issue・文書・受け取った質問の原文の場所）。差し戻しなら、外す・直すをしてから呼び直し、「判定：通す」にしてから出す。"
+    "関係する記録＝issue・文書・受け取った質問の原文の場所）。差し戻しなら、外す・直すをしてから args に「再点検」と書いて1回だけ呼び直す。"
+    "2回目も差し戻しなら、3回目は呼ばず、返答に残った指摘と「利用者確認：2回で通らず、残りはあなたのレビューへ」の行を書いて依頼者のレビューに回す。"
 )
+REVIEW = re.compile(r"^利用者確認[：:].*2回", re.M)  # 2回で通らず、依頼者のレビューに回した印（#5）
 
 
 def deny(reason):
@@ -121,6 +123,8 @@ def main():
         return  # チェック自体が裏で走っている途中は止めない
     if check_at > edit_at and passed(result):
         return
+    if check_at > edit_at and REVIEW.search(data.get("last_assistant_message") or ""):
+        return  # 2回で通らず、残りを依頼者のレビューに回した
     why = "ask-check を呼んでいない" if check_at < 0 else (
         "問い・依頼を書いた後に ask-check を呼び直していない" if check_at < edit_at else "最後の ask-check が「判定：通す」でない")
     counter = os.path.join(STATE, "ask-check-gate-" + re.sub(r"[^\w-]", "", "%s-%s" % (data.get("session_id"), key)))
@@ -128,8 +132,8 @@ def main():
     if os.path.exists(counter):
         with open(counter) as fh:
             count = int(fh.read() or 0)
-    if count >= 3:
-        print(json.dumps({"systemMessage": "質問・依頼のチェックが3回通らないまま返答が出ました：" + why}))
+    if count >= 2:
+        print(json.dumps({"systemMessage": "質問・依頼のチェックが2回通らないまま返答が出ました（残りは依頼者のレビューへ）：" + why}))
         return
     os.makedirs(STATE, exist_ok=True)
     with open(counter, "w") as fh:

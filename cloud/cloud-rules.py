@@ -9,7 +9,7 @@ try:
     age = (datetime.date.today() - datetime.date.fromisoformat(d)).days
     ctx = "【共通の決まり（版 %s。起動のたびに公開リポジトリから取得）】\n%s" % (d, ctx)
     if age >= 3:
-        msg.append("共通の決まりの同期が%d日止まっています（MIRROR_TOKEN の期限切れの恐れ）" % age)
+        msg.append("共通の決まりの公開側が%d日更新されていません（自動の同期は #4 でやめました。claude-common のセッションで「同期して」と頼むと、Claude が手動の同期を実行します）" % age)
 except Exception as e:
     msg.append("共通の決まりを取れませんでした（%s）。この会話は共通の決まりが載っていません" % type(e).__name__)
 if msg:
