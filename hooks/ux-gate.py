@@ -28,7 +28,7 @@ IGNORE_PATH = re.compile(r"scratchpad|[/\\]\.claude[/\\]|zz-preview|[/\\]gates[/
 CONFIRMED = re.compile(r"^確認済み[：:].*利用者|^利用者確認[：:].*2回")
 MERGED = "まとめて点検"  # ask-check が送る文を読み手・困りごとまでまとめて見た印
 JUDGE = re.compile(r"推奨|勧め|おすすめ|提案|べきです|のがよい|ほうがよい|方がよい|と考えます|決めたこと|案[A-CＡ-Ｃ]")
-DOMAIN = re.compile(r"画面|UI|UX|利用者|ユーザ|使う人|お客|顧客|事業|料金|価格|値段|プラン|機能|LP|文面|投稿|導線|営業|施策|一覧")
+DOMAIN = re.compile(r"画面|UI|UX|お客|顧客|事業|料金|価格|値段|LP|文面|投稿|導線|営業|施策")  # 一般語（利用者・プラン・機能・一覧など）は外す。言い換えは Stop の照合役が中身で見る
 
 
 def load(path):
@@ -108,6 +108,8 @@ def passed(result):
 
 def topic(text):
     text = text.split("【ゲート】")[0]
+    # 「確認済み：ゲート・利用者確認 通した」の行は、確認を通した印なので語の判定に使わない
+    text = "\n".join(x for x in text.splitlines() if not CONFIRMED.match(x.strip()))
     return bool(JUDGE.search(text) and DOMAIN.search(text))
 
 
