@@ -86,6 +86,18 @@ def scan(span):
     return edit_at, check_at, result
 
 
+def checks(span, after=-1):
+    """直した位置より後に check を呼んだ回数（記録で数える。返答の文面は見ない。直す前の呼び出しは数えない）。"""
+    n = hits = 0
+    for o in span:
+        for b in blocks(o):
+            n += 1
+            if (n > after and b.get("type") == "tool_use" and b.get("name") == "Skill"
+                    and str((b.get("input") or {}).get("skill", "")).split(":")[-1] == SKILL):
+                hits += 1
+    return hits
+
+
 def passed(result):
     marks = re.findall(r"判定\s*[：:]\s*(通す|差し戻す)", result)
     return bool(marks) and marks[-1] == "通す"
@@ -94,9 +106,8 @@ def passed(result):
 HOW = (
     "Skill ツールで skill「ask-check」を呼ぶ（args：出す問い・依頼の全文、誰が誰に出すか、"
     "関係する記録＝issue・文書・受け取った質問の原文の場所）。差し戻しなら、外す・直すをしてから args に「再点検」と書いて1回だけ呼び直す。"
-    "2回目も差し戻しなら、3回目は呼ばず、返答に残った指摘と「利用者確認：2回で通らず、残りはあなたのレビューへ」の行を書いて依頼者のレビューに回す。"
+    "2回目も差し戻しなら、3回目は呼ばず、残った指摘と直す案を返答に書いて依頼者のレビューに回す（確認の回数や結果は書かない。判定はこの会話の記録で数える）。"
 )
-REVIEW = re.compile(r"^利用者確認[：:].*2回", re.M)  # 2回で通らず、依頼者のレビューに回した印（#5）
 
 
 def deny(reason):
@@ -114,7 +125,7 @@ def main():
     if event == "PreToolUse":
         if check_at < 0:
             deny("依頼者に質問する前に、質問のチェック（要るか・導けないか・聞く相手・決定済み・こちらの作業・受け取った質問・1件ずつ）が要る。" + HOW)
-        elif not passed(result):
+        elif not passed(result) and checks(span, edit_at) < 2:  # 2回で通らなければ、依頼者に聞いてよい（残りを決めてもらう）
             deny("最後の ask-check が「判定：通す」でない。" + HOW)
         return
     if edit_at < 0:
@@ -123,8 +134,8 @@ def main():
         return  # チェック自体が裏で走っている途中は止めない
     if check_at > edit_at and passed(result):
         return
-    if check_at > edit_at and REVIEW.search(data.get("last_assistant_message") or ""):
-        return  # 2回で通らず、残りを依頼者のレビューに回した
+    if check_at > edit_at and checks(span, edit_at) >= 2:
+        return  # 2回呼んで通らなかった：残りを依頼者のレビューに回す（記録で判定。返答に印の行は要らない）
     why = "ask-check を呼んでいない" if check_at < 0 else (
         "問い・依頼を書いた後に ask-check を呼び直していない" if check_at < edit_at else "最後の ask-check が「判定：通す」でない")
     counter = os.path.join(STATE, "ask-check-gate-" + re.sub(r"[^\w-]", "", "%s-%s" % (data.get("session_id"), key)))
