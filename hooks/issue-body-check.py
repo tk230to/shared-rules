@@ -2,6 +2,8 @@
 本文か件名を変えるのに、点検の印（# issue-reviewed）が無ければ止める。本文の文字数と日付つき見出しは警告だけ。
 本文を書き換えるときは、読んだ時点の本文（<本文ファイル>.base）といまの本文を比べ、違えば止める（楽観的ロック）。
 複数のセッションが同じ issue を書き換え、古い本文で上書きして切り戻るのを防ぐ（2026-12-18 依頼者指示）。
+見るのは実行される命令だけ。ファイルに書く文・コメントの文・検索語・コミットの説明の中の例文では止めない（#26）。
+抜け：知らない命令（python・bash など）が混じるコマンドと PowerShell は全体を見るので、例文でも止まる。
 """
 import difflib
 import json
@@ -11,6 +13,7 @@ import subprocess
 import sys
 
 MAX_CHARS = 30000
+HINT = "issue を書き換えていないのに止まったときは、例文がコマンドに入っている。その文を Write でファイルに書くか、python・bash などの命令と分けて実行する。"
 MAX_DATED_HEADINGS = 3
 
 
@@ -227,6 +230,153 @@ def lock_check(cmd: str, path: str, cwd: str, session: str = "") -> bool:
     return False
 
 
+# 渡された文を実行しない命令。これと gh だけのコマンドに限り、書かれているだけの文を判定から外す（#26）
+SAFE = set("cat tee echo printf grep egrep fgrep rg ls cd pwd head tail wc mkdir touch true sleep date jq cut sort uniq diff test [ :".split())
+SAFE_GIT = {"commit", "push", "fetch", "log", "grep", "diff", "show", "status", "add", "branch", "rev-parse"}
+CONTROL = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "fi", "done", "time"}
+ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+TEXT_FLAGS = {"-b", "--body", "-t", "--title", "-q", "--jq"}
+FIELD_FLAGS = {"-f", "-F", "--field", "--raw-field"}
+
+
+def split_shell(cmd: str):
+    """引用符の外の区切り（; & | 改行 かっこ `）で分け、語の並びの一覧を返す。
+    引用符が閉じていない、または二重引用符の中の $( ) にさらに引用符があって終わりを言い切れなければ None。"""
+    segs, words, cur, q, i = [], [], "", "", 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "\\" and q != "'":
+            cur += cmd[i:i + 2]
+            i += 2
+            continue
+        if q == '"' and (c == "`" or cmd[i:i + 2] == "$("):
+            # 次の " までに $( ) や ` ` が閉じていなければ、その " は中の命令のもの
+            end = cmd.find('"', i)
+            inner = cmd[i:end]
+            if end < 0 or re.search(r"['\\#]", inner) or inner.count("(") != inner.count(")") or inner.count("`") % 2:
+                return None
+            cur += inner
+            i = end
+            continue
+        if q:
+            cur += c
+            if c == q:
+                q = ""
+        elif c in "\"'":
+            q = c
+            cur += c
+        elif c == "#" and not cur:  # 注釈は行の終わりまで飛ばす
+            while i < len(cmd) and cmd[i] != "\n":
+                i += 1
+            continue
+        elif c in " \t\r":
+            if cur:
+                words.append(cur)
+            cur = ""
+        elif c in ";|\n()`" or (c == "&" and cmd[i - 1:i] not in ("<", ">") and cmd[i + 1:i + 2] != ">"):
+            if cur:
+                words.append(cur)
+            if words:
+                segs.append(words)
+            words, cur = [], ""
+        else:
+            cur += c
+        i += 1
+    if q:
+        return None
+    if cur:
+        words.append(cur)
+    return segs + [words] if words else segs
+
+
+def runs_inside(word: str) -> bool:
+    """単一引用符の外に $( ) か ` ` があり、中の命令が実行される語か。"""
+    def plain(m):
+        t = m.group(0)
+        return re.sub(r"(?s)\\.", "", t) if t[0] == '"' else ""
+    word = re.sub(r"""\\.|"(?:\\.|[^"\\])*"|'[^']*'""", plain, word, flags=re.S)
+    return "$(" in word or "`" in word
+
+
+def strip_head(words: list) -> list:
+    """先頭の制御の語と、変数の代入（FOO=1）を外す。"""
+    i = 0
+    while i < len(words) and (words[i] in CONTROL or ASSIGN.match(words[i])):
+        i += 1
+    return words[i:]
+
+
+def known(words: list) -> bool:
+    """渡された文を実行しないと分かっている命令か（gh を含む）。"""
+    w = strip_head(words)
+    if w and w[0] == "git":
+        rest = w[3:] if w[1:2] == ["-C"] else w[1:]
+        return rest[:1] != [] and rest[0] in SAFE_GIT
+    return not w or w[0] in SAFE or w[0] == "gh"
+
+
+def drop_heredocs(cmd: str) -> str:
+    """ファイルや gh に渡すだけのヒアドキュメントの中身を外す。中で命令が走るもの、読む側が分からないものは残す。"""
+    lines, out, i = cmd.split("\n"), [], 0
+    last = {ln.strip(" \t"): n for n, ln in enumerate(lines)}  # 終わりの印が後ろに無いものを、探さずに見分ける
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        m = re.search(r"""(?<!<)<<-?[ \t]*(['"]?)(\w+)\1""", line)
+        # 注釈や引用符の中の << と、次の行へ続く行は、ヒアドキュメントと言い切れないので外さない
+        pre = line[:m.start()] if m else ""
+        sub = pre.rfind('"$(')
+        odd = pre.count("'") % 2 or (pre[:sub] + pre[sub + 1:] if sub >= 0 else pre).count('"') % 2
+        if not m or last.get(m.group(2), -1) < i or odd or re.search(r"[#\\]", pre) or line.endswith("\\"):
+            out.append(line)
+            continue
+        end = i
+        while lines[end].strip(" \t") != m.group(2):
+            end += 1
+        body = lines[i:end + 1]
+        runs = not m.group(1) and re.search(r"\$\(|`", "\n".join(body))
+        # 行の中の命令を、引用符を見ずに粗く分ける。1つでも分からなければ残す
+        parts = [x.replace('"', " ").split() for x in re.split(r"\$\(|[`()|;&]", re.sub(r"\d?>&\d", " ", line))]
+        if runs or not all(known(x) for x in parts):
+            out += [line] + body
+        else:
+            out.append(line[:m.start()] + " " + line[m.end():])
+        i = end + 1
+    return "\n".join(out)
+
+
+def gh_text(words: list) -> str:
+    """gh の語の並びから、本文・件名・抽出式の値（書かれているだけの文）を伏せる。"""
+    out, prev, api = [], "", words[1:2] == ["api"]
+    for w in words:
+        if not runs_inside(w):
+            if prev in TEXT_FLAGS:
+                w = "_"
+            elif api and prev in FIELD_FLAGS:
+                w = re.sub(r"(?s)^['\"]?(\w+)=.*", r"\1=_", w)
+            else:
+                w = re.sub(r"(?s)^(--(?:body|title|jq))=.*", r"\1=_", w)
+        out.append(w)
+        prev = w
+    return " ".join(out)
+
+
+def executed(cmd: str) -> list:
+    """実行される部分だけを、命令ごとの文字列で返す。言い切れないとき（知らない命令・閉じない引用符）は全体をそのまま返す。"""
+    text = drop_heredocs(cmd)
+    segs = None if "((" in text else split_shell(text)  # (( )) の中は引用符の決まりが違う
+    if segs is None or not all(known(w) for w in segs):
+        return [cmd]
+    out = []
+    for words in segs:
+        w = strip_head(words)
+        if w and w[0] == "gh":
+            out.append(gh_text(w))
+            words = words[:len(words) - len(w)]
+        out.extend(x for x in words if runs_inside(x))
+    return out
+
+
 def main() -> int:
     try:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
@@ -244,21 +394,26 @@ def main() -> int:
                 p = os.path.join(cwd, p)
             after_edit(cmd, p, cwd, session)
         return 0
+    reviewed = "# issue-reviewed" in cmd
+    # PowerShell は引用の決まりが違うので、全体を見る
+    parts = [cmd] if data.get("tool_name") == "PowerShell" else executed(cmd)
+    cmd = "\n".join(parts)
     # gh api で issue の本文を直接書き換えると、比べる仕組みを通らない
-    if re.search(r"gh\s+api\b", cmd) and re.search(r"issues/\d+(?!\d|/comments)", cmd) and \
-            re.search(r"(-X|--method)\s*(PATCH|POST|PUT)", cmd, re.I) and re.search(r"(-f|-F|--field|--raw-field|--input)\s*['\"]?body\b|--input", cmd):
-        return deny("issue の本文を `gh api` で書き換えない。`gh issue edit N --body-file <ファイル>` を使う（他のセッションの変更と突き合わせるため）。")
+    if any(re.search(r"gh\s+api\b", c) and re.search(r"issues/\d+(?!\d|/comments)", c) and
+           re.search(r"(-X|--method)[\s=]*(PATCH|POST|PUT)", c, re.I) and
+           re.search(r"(-f|-F|--field|--raw-field|--input)[\s=]*['\"]?body\b|--input", c) for c in parts):
+        return deny("issue の本文を `gh api` で書き換えない。`gh issue edit N --body-file <ファイル>` を使う（他のセッションの変更と突き合わせるため）。" + HINT)
     if re.search(r"gh\s+issue\s+view\b", cmd):
         take_snapshot(cmd, cwd, session)
     pre = []  # 作成前の重複・日本語の --search は issue-dup-guard.py が判定する
     changes_content = re.search(r"gh\s+issue\s+create\b", cmd) or (
         re.search(r"gh\s+issue\s+edit\b", cmd) and re.search(r"--(body|body-file|title)\b|\s-[bFt]\s", cmd)
     )
-    if changes_content and "# issue-reviewed" not in cmd:
+    if changes_content and not reviewed:
         reason = (
             "issue の作成・本文/件名の更新の前に、skill issue-review の項目（テンプレートの章立て・決定事項と理由・"
             "古い情報を残さない・経緯はやり取りだけ・止まっているもの・件名の分類 ほか）を当て、結果をチャットに表で書くこと。"
-            "直した後、コマンドの末尾に `# issue-reviewed` を付けて再実行する。"
+            "直した後、コマンドの末尾に `# issue-reviewed` を付けて再実行する。" + HINT
         )
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
         sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
