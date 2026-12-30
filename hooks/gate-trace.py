@@ -79,7 +79,7 @@ def changed(span):
                 # 書いただけの例文は数えない（#29）
                 if CHANGE_CMD.search(cmd) and (name == "PowerShell" or any(CHANGE_CMD.search(c) for c in executed(cmd))):
                     return True
-            if CHANGE_TOOLS.search(name) and "scratchpad" not in str(inp.get("file_path", "")):
+            if CHANGE_TOOLS.search(name) and not re.search(r"scratchpad|\.reply\.md$", str(inp.get("file_path", ""))):
                 return True
     return False
 

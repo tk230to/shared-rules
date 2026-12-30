@@ -56,6 +56,7 @@ def main() -> int:
                 asked = True
             if b.get("type") == "text":
                 last_text = b.get("text", "")
+    last_text = data.get("last_assistant_message") or last_text  # 下書きの点検では、返答はまだ記録に無い
     if WAIT.search(last_text) and not asked:
         sys.stdout.buffer.write(json.dumps({"decision": "block", "reason": REASON}, ensure_ascii=False).encode("utf-8"))
     return 0
