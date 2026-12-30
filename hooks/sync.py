@@ -7,8 +7,10 @@
 import json
 import os
 import subprocess
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOCK_STALE = 120  # 秒。fetch と merge の時間切れ（15 秒ずつ）より十分長く
 
 
 def git(*args, timeout=5):
@@ -49,14 +51,37 @@ def check_repo():
         return ["共通の決まりが clone の外（%s）から読まれていて、更新されません。Claude Code を新しくして入れ直してください" % ROOT]
     out = []
     before = git("rev-parse", "HEAD")[1]
+    # 同時に起動した複数のセッションが同じ clone で pull すると、FETCH_HEAD に複数の行が入り
+    # 「Cannot fast-forward to multiple branches」で失敗する（2026-12-22、7〜8 セッション同時起動）。
+    # ロックで 1 つずつにし、取れなければ取り込みは先に始めたセッションに任せる。
+    # 取り込みは fetch と merge に分け、FETCH_HEAD ではなく追跡ブランチ（@{u}）から進める。
+    lock = os.path.join(ROOT, ".git", "claude-sync.lock")
     try:
-        code, _, err = git("pull", "--ff-only", "-q", timeout=15)
-        if code:
-            out.append("共通の決まりの取り込みに失敗：%s" % (err.splitlines()[-1] if err else "理由不明"))
-        elif git("rev-parse", "HEAD")[1] != before:
-            out.append("共通の決まりが更新されました。新しいセッションか /reload-plugins で効きます")
-    except subprocess.TimeoutExpired:
-        out.append("共通の決まりの取り込みが15秒で終わりませんでした")
+        if time.time() - os.path.getmtime(lock) > LOCK_STALE:
+            os.remove(lock)  # 前のセッションが落ちて残ったロック
+    except OSError:
+        pass
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except OSError:
+        fd = None
+    if fd is not None:
+        os.close(fd)
+        try:
+            code, _, err = git("fetch", "-q", timeout=15)
+            if not code:
+                code, _, err = git("merge", "--ff-only", "-q", "@{u}", timeout=15)
+            if code:
+                out.append("共通の決まりの取り込みに失敗：%s" % (err.splitlines()[-1] if err else "理由不明"))
+            elif git("rev-parse", "HEAD")[1] != before:
+                out.append("共通の決まりが更新されました。新しいセッションか /reload-plugins で効きます")
+        except subprocess.TimeoutExpired:
+            out.append("共通の決まりの取り込みが15秒で終わりませんでした")
+        finally:
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
     if git("status", "--porcelain")[1]:
         out.append("共通の決まりに未コミットの直しがあります（他の PC に届いていません）")
     ahead = git("rev-list", "--count", "@{u}..HEAD")[1]

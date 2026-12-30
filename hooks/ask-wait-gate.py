@@ -5,7 +5,7 @@ import json
 import re
 import sys
 
-WAIT = re.compile(r"■状態：[^\n]*あなたの回答待ち|返事待ち：")
+WAIT = re.compile(r"■状態：[^\n]*(あなた|依頼者)の回答待ち|返事待ち：")
 
 REASON = (
     "返答に「あなたの回答待ち」（または「返事待ち：」）と書いたが、このターンで AskUserQuestion を呼んでいない。"

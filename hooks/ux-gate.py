@@ -25,7 +25,8 @@ UI_PATH = re.compile(
     re.I,
 )
 IGNORE_PATH = re.compile(r"scratchpad|[/\\]\.claude[/\\]|zz-preview|[/\\]gates[/\\]", re.I)
-CONFIRMED = re.compile(r"^確認済み[：:].*利用者|^利用者確認[：:].*2回")
+CONFIRMED = re.compile(r"^確認済み[：:].*利用者")
+TEST_PATH = re.compile(r"\.(test|spec)\.\w+$", re.I)
 MERGED = "まとめて点検"  # ask-check が送る文を読み手・困りごとまでまとめて見た印
 JUDGE = re.compile(r"推奨|勧め|おすすめ|提案|べきです|のがよい|ほうがよい|方がよい|と考えます|決めたこと|案[A-CＡ-Ｃ]")
 DOMAIN = re.compile(r"画面|UI|UX|お客|顧客|事業|料金|価格|値段|LP|文面|投稿|導線|営業|施策")  # 一般語（利用者・プラン・機能・一覧など）は外す。言い換えは Stop の照合役が中身で見る
@@ -42,6 +43,42 @@ def load(path):
             if o.get("type") in ("user", "assistant"):
                 out.append(o)
     return out
+
+
+def strip_text(cmd):
+    """コマンドから、ヒアドキュメント・here-string・-m のメッセージなどの文の部分を外す（中の語をコマンドと見ないため）。"""
+    cmd = re.sub(r"""<<-?\s*['"]?(\w+)['"]?.*?^\s*\1\s*$""", " ", cmd, flags=re.S | re.M)
+    cmd = re.sub(r"""@['"].*?^['"]@""", " ", cmd, flags=re.S | re.M)
+    return re.sub(r"""(-m|--message|--body|--title)\s+("[^"]*"|'[^']*')""", " ", cmd)
+
+
+def ui_paths(text):
+    return [m.group(0) for m in re.finditer(r"[^\s\"'<>|;&()]+", text)
+            if UI_PATH.search(m.group(0)) and not IGNORE_PATH.search(m.group(0)) and not TEST_PATH.search(m.group(0))]
+
+
+def is_ui_edit(cmd):
+    """画面のファイルを書き換えうるコマンドか。"""
+    # 書き出す先が画面のファイル
+    for m in re.finditer(r"(?:Out-File|Set-Content|Add-Content)\s+(?:-\w+\s+)*([^\s;|&]+)|>>?\s*([^\s;|&]+)", cmd):
+        if ui_paths(m.group(1) or m.group(2) or ""):
+            return True
+    if not ui_paths(cmd):
+        return False
+    if re.search(r"\.write\(|sed -i|--write\b|--fix\b", cmd):
+        return True
+    # 複写・移動・git での戻し・当て（コミットを数えない代わりに、ここで拾う）
+    for part in re.split(r"&&|\|\||[;\n]", cmd):
+        if re.search(r"(^|[\s(|])(cp|mv|tee|Copy-Item|Move-Item|cpi|mi)\s"
+                     r"|\bgit\s+(-C\s+\S+\s+)?(checkout|restore|apply|stash\s+pop|stash\s+apply|cherry-pick|merge|rebase|reset|pull)\b",
+                     part) and ui_paths(part):
+            return True
+    # 画面のパスを渡したスクリプト（テスト・lint・型の確認は読むだけ）
+    for part in re.split(r"&&|\|\||[;|\n]", cmd):
+        if (re.search(r"(^|[\s(])(python3?|py|node|npx|perl|ruby)\s", part) and ui_paths(part)
+                and not re.search(r"\b(vitest|jest|eslint|tsc|vue-tsc|playwright|prettier --check)\b", part)):
+            return True
+    return False
 
 
 def blocks(o):
@@ -76,10 +113,11 @@ def scan(span):
                     if UI_PATH.search(p) and not IGNORE_PATH.search(p):
                         edit_at = n
                 elif name in ("Bash", "PowerShell"):
-                    cmd = str(inp.get("command", ""))
-                    writes = re.search(r"git commit|\.write\(|Set-Content|Out-File|sed -i|cat\s*>", cmd)
-                    if writes and any(not IGNORE_PATH.search(m.group(0)) for m in re.finditer(r"[^\s\"']+", cmd)
-                                      if UI_PATH.search(m.group(0))):
+                    cmd = strip_text(str(inp.get("command", "")))
+                    # コミットは中身を変えないので数えない（点検した版をそのままコミットしても止めない）。
+                    # 直したと数えるのは、画面のファイルへの書き出しか、画面のパスを渡してスクリプトを走らせたとき。
+                    # テスト・lint・型の確認は読むだけなので数えない
+                    if is_ui_edit(cmd):
                         edit_at = n
                 elif name == "Skill" and str(inp.get("skill", "")).split(":")[-1] == SKILL:
                     check_at, check_id, result = n, b.get("id"), ""
@@ -101,6 +139,18 @@ def scan(span):
     return edit_at, check_at, result
 
 
+def checks(span, after=-1):
+    """直した位置より後に check を呼んだ回数（記録で数える。返答の文面は見ない。直す前の呼び出しは数えない）。"""
+    n = hits = 0
+    for o in span:
+        for b in blocks(o):
+            n += 1
+            if (n > after and b.get("type") == "tool_use" and b.get("name") == "Skill"
+                    and str((b.get("input") or {}).get("skill", "")).split(":")[-1] == SKILL):
+                hits += 1
+    return hits
+
+
 def passed(result):
     marks = re.findall(r"判定\s*[：:]\s*(通す|差し戻す)", result)
     return bool(marks) and marks[-1] == "通す"
@@ -115,7 +165,7 @@ def topic(text):
 
 HOW = (
     "Skill ツールで skill「ux-check」を呼ぶ（args：対象の案・画面・差分の場所、誰がどんな困りごとを解消するために使うか、関係する文書や記録）。"
-    "結果を受けてから出す。返答には「確認済み：ゲート・利用者確認 通した」の1行を書く（依頼者が中身を見たいと言ったときだけ「【利用者】誰の・どんな困りごと／解消できるか／判定」を書く）。"
+    "差し戻しなら、args に「再点検」、前回結果（×と根拠・未確認点）、修正後の実物、変更箇所を渡して1回だけ呼び直す。2回目も差し戻しなら残った指摘を依頼者のレビューに回す。結果を受けてから出す。返答に確認済みの行は書かない（通った記録は ux-check の結果に残る）。依頼者が中身を見たいと言ったときだけ「【利用者】誰の・どんな困りごと／解消できるか／判定」を書く。"
 )
 
 
@@ -158,13 +208,11 @@ def main():
         bad.append("ux-check を呼んでいない")
     elif edit_at > check_at:
         bad.append("直した後に ux-check を呼び直していない")
+    handed = check_at > edit_at and not passed(result) and checks(span, edit_at) >= 2  # 2回呼んで通らず：依頼者のレビューに回す
+    if handed:
+        return
     line = next((x for x in reply.splitlines() if "【利用者】" in x), "")
-    done = next((x for x in reply.splitlines() if CONFIRMED.match(x.strip())), "")
-    if done:
-        pass  # 依頼者に中身を見せない形：「確認済み：ゲート・利用者確認 通した」の1行だけ。中身は ux-check の結果に残る
-    elif not line:
-        bad.append("返答に「確認済み：ゲート・利用者確認 通した」の行（または「【利用者】」の行）が無い")
-    elif "困" not in line:
+    if line and "困" not in line:  # 確認の行は要らない（記録で判定）。【利用者】の行を書くなら困りごとを書く
         bad.append("「【利用者】」の行に、どんな困りごとかが無い")
     if not bad:
         return

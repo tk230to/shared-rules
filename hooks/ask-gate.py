@@ -160,6 +160,7 @@ def main() -> int:
                             "変えた文を1文ずつ通し（理由・肯定形・範囲・"
                             "起きた失敗だけ・1文1要素・用語）、system・指示文・確かめの文と意味が重ならないかを確かめ、"
                             "結果を証跡の「## 精査」と issue に書いてから聞く（順番は ①精査→②レビュー→③AIを呼ばない確認→④測定）。")
+    # 本文は、ダイアログが閉じた後で transcript に書き込まれる。ここでは読めないので、止めずに記録だけ残す（docstring の 7）
     body = turn_text(data.get("transcript_path"))
     lack = [w for w in BODY_WORDS if w not in body] if body is not None else []
     # 本文の記録は、質問の呼び出しより遅れて書かれることがある。語が足りないときは、止める前に読み直す

@@ -24,9 +24,9 @@ CHANGE_CMD = re.compile(r"git (commit|push)|gh pr (create|merge)|gh issue (creat
 URL = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
 
 FORMAT = (
-    "返答は必ず1行目を「■結論：」で始める（やったこと・判断・勧めを1〜2文。依頼者はそこから読む）。"
+    "返答は必ず1行目を「■結論」で始める（やったこと・判断・勧めを1〜2文。依頼者はそこから読む）。"
     "直しや勧めがあるときは、次の形のゲートを書く（各行は15字以上で、実際にしたことを書く。していないなら、してから書く）。"
-    "置き場は、返答の状態の行の前、または依頼者に見せないなら ~/.claude/gates/<session_id>.gate.md（このターンの中で書く）に書き、返答には「確認済み：ゲート・利用者確認 通した」の1行だけ書く。\n"
+    "置き場は、返答の状態の行の前、または依頼者に見せないなら ~/.claude/gates/<session_id>.gate.md（このターンの中で書く）に書く（返答にはゲートも確認の行も書かない。ファイルを書いた記録で判定する）。\n"
     "【ゲート】\n"
     "- 裏取り・前提・問い直し：何を読む・動かして確かめたか（未確認は「未確認」）／疑った前提／「本当にそれで良いか」を1回問うた結果\n"
     "- 定石：そのタスク・検討の分野の定石を幅広く（使う道具の公式だけで済ませない）。分野の名前、この会話で開いた出典の URL、沿わせ方。無ければ「該当なし」と理由\n"
@@ -131,8 +131,6 @@ def problems(reply, entries, filed=""):
         gate = reply.split("【ゲート】", 1)[1]
     elif filed.strip():
         gate = filed.split("【ゲート】", 1)[-1]
-        if not re.search(r"^確認済み[：:].*ゲート", reply.replace("\r", ""), re.M):
-            return ["返答に「確認済み：ゲート・利用者確認 通した」の1行が無い（ゲートをファイルに書いたときは、通した事実をこの1行で見せる）"]
     else:
         return ["【ゲート】の欄が無い（返答に書くか、ゲート用のファイルに書く）"]
     bad = []
@@ -161,7 +159,7 @@ def shape(reply):
     短い返答（状態の行だけ等）も対象. 見るのは last_assistant_message（その発言の最後の文）だけ."""
     if not reply.strip():
         return []
-    return [] if reply.lstrip().startswith("■結論：") else ["返答が「■結論：」で始まっていない"]
+    return [] if reply.lstrip().startswith("■結論") else ["返答が「■結論」で始まっていない"]
 
 
 def main():

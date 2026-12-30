@@ -1,8 +1,13 @@
 """gh issue edit / create の前に点検する（PreToolUse）。
 本文か件名を変えるのに、点検の印（# issue-reviewed）が無ければ止める。本文の文字数と日付つき見出しは警告だけ。
+本文を書き換えるときは、読んだ時点の本文（<本文ファイル>.base）といまの本文を比べ、違えば止める（楽観的ロック）。
+複数のセッションが同じ issue を書き換え、古い本文で上書きして切り戻るのを防ぐ（2026-12-18 依頼者指示）。
 """
+import difflib
 import json
+import os
 import re
+import subprocess
 import sys
 
 MAX_CHARS = 30000
@@ -15,12 +20,236 @@ def emit(msgs) -> None:
     sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
 
 
+def deny(reason: str) -> int:
+    out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
+    sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+    return 0
+
+
+def read_text(path: str) -> str:
+    """BOM 付き UTF-8・UTF-16 も読む（PowerShell 5.1 の `>` は BOM を付けるため）。"""
+    raw = open(path, "rb").read()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
+
+
+def norm(s: str) -> str:
+    s = s.replace("\ufeff", "")
+    return "\n".join(line.rstrip() for line in s.replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
+
+
+def resolve(path: str) -> str:
+    tmp = os.environ.get("TEMP", "")
+    for k in ("$env:TEMP", "${env:TEMP}", "%TEMP%", "$TEMP", "${TEMP}"):
+        path = path.replace(k, tmp)
+    path = os.path.expanduser(path)
+    m = re.match(r"^/([a-zA-Z])/(.*)$", path)  # Git Bash の /c/... を C:/... に
+    if m:
+        path = f"{m.group(1).upper()}:/{m.group(2)}"
+    return path
+
+
+NOTES = []
+SNAP_ROOT = os.path.join(os.path.expanduser("~"), ".claude", "issue-snapshots")
+
+
+def gh_issue(num: str, repo, cwd: str):
+    """いまの本文と URL を返す（取れなければ例外）。"""
+    args = ["gh", "issue", "view", num, "--json", "body,url"]
+    if repo:
+        args += ["--repo", repo]
+    r = subprocess.run(args, cwd=cwd or None, capture_output=True, timeout=20)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.decode("utf-8", "replace")[:300])
+    d = json.loads(r.stdout.decode("utf-8"))
+    return d.get("body") or "", d.get("url") or ""
+
+
+def snap_path(session: str, url: str) -> str:
+    """セッションごと・issue ごとの「最初に読んだ時点の本文」。url 例: https://github.com/o/r/issues/12"""
+    m = re.search(r"github\.com/([^/]+)/([^/]+)/issues/(\d+)", url)
+    key = f"{m.group(1)}_{m.group(2)}_{m.group(3)}" if m else re.sub(r"\W", "_", url)
+    return os.path.join(SNAP_ROOT, re.sub(r"[^\w.-]", "_", session or "nosession"), key + ".md")
+
+
+def write_text(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def take_snapshot(cmd: str, cwd: str, session: str) -> None:
+    """`gh issue view N` を走らせる前に、そのセッションがまだ読んでいなければ、いまの本文を控える（PreToolUse）。
+    控えは、そのセッションが自分で書き換えに成功するまで動かさない。後から読み直しても、比べる元は最初に読んだ本文のまま。"""
+    for num in re.findall(r"gh\s+issue\s+view\s+(?:\S*/issues/)?#?(\d+)", cmd):
+        repo = re.search(r"(?:--repo|-R)[\s=]+(\S+)", cmd)
+        try:
+            live, url = gh_issue(num, repo.group(1) if repo else None, cwd)
+        except Exception:
+            continue
+        sp = snap_path(session, url)
+        if not os.path.exists(sp):
+            write_text(sp, live)
+
+
+def after_edit(cmd: str, path: str, cwd: str, session: str) -> None:
+    """書き換えが反映されたら、控えをいまの本文に進める（PostToolUse）。反映されていなければ動かさない。"""
+    num = re.search(r"gh\s+issue\s+edit\s+(?:\S*/issues/)?#?(\d+)", cmd)
+    if not num:
+        return
+    repo = re.search(r"(?:--repo|-R)[\s=]+(\S+)", cmd)
+    try:
+        live, url = gh_issue(num.group(1), repo.group(1) if repo else None, cwd)
+        if norm(live) == norm(read_text(path)):
+            write_text(snap_path(session, url), live)
+            if os.path.exists(path + ".base"):
+                write_text(path + ".base", live)
+    except Exception:
+        pass
+
+
+def merge3(mine: str, base: str, theirs: str):
+    """git merge-file で 3 方向に合わせる。(合わせた本文, 衝突の有無) を返す。"""
+    import tempfile
+    d = tempfile.mkdtemp(prefix="issue-merge-")
+    files = []
+    for name, text in (("mine", mine), ("base", base), ("theirs", theirs)):
+        p = os.path.join(d, name + ".md")
+        write_text(p, norm(text) + "\n")
+        files.append(p)
+    r = subprocess.run(["git", "merge-file", "-p", "-L", "自分の直し", "-L", "読んだ時点", "-L", "他のセッション", *files],
+                       capture_output=True, timeout=20)
+    return r.stdout.decode("utf-8", "replace"), r.returncode != 0
+
+
+def lock_check(cmd: str, path: str, cwd: str, session: str = "") -> bool:
+    """止めたら True を返す。
+    比べる元は、このセッションが最初に読んだ本文（控え）。無ければ <本文ファイル>.base。
+    他のセッションの変更があれば 3 方向で合わせ、衝突が無ければ本文ファイルに書き戻して通す。衝突すれば止める。"""
+    num = re.search(r"gh\s+issue\s+edit\s+(?:\S*/issues/)?#?(\d+)", cmd)
+    if not num:
+        return False
+    repo = re.search(r"(?:--repo|-R)[\s=]+(\S+)", cmd)
+    try:
+        live, url = gh_issue(num.group(1), repo.group(1) if repo else None, cwd)
+    except Exception as e:
+        deny(f"issue #{num.group(1)} のいまの本文を取れなかったので、書き換えを止めた（{e}）。取れる状態で再実行する。")
+        return True
+    sp = snap_path(session, url)
+    if os.path.exists(sp):
+        base = read_text(sp)
+        mine = read_text(path)
+        # 前回このセッションが書いた本文が、いまの本文と同じなら、それを比べる元にする
+        # （PostToolUse が動かなかった・gh が時間切れになったときも、自分の書き換えを他人の変更と取り違えないため）
+        pend = sp + ".pending"
+        if norm(live) != norm(base) and os.path.exists(pend):
+            p = read_text(pend)
+            if norm(live) == norm(p):
+                base = live
+                write_text(sp, live)
+            else:
+                # 前回の自分の書き換えが反映され、その後で他のセッションが書いた場合。
+                # 自分の書き換え（控え→前回書いた本文）がいまの本文に入っていれば、前回書いた本文を比べる元にする
+                bset, pset, lset = set(norm(base).split("\n")), set(norm(p).split("\n")), set(norm(live).split("\n"))
+                own_added = [l for l in pset - bset if l.strip()]
+                own_removed = [l for l in bset - pset if l.strip()]
+                if own_added or own_removed:
+                    if all(l in lset for l in own_added) and not any(l in lset for l in own_removed):
+                        base = p
+                        write_text(sp, p)
+        if norm(live) == norm(base):
+            write_text(pend, mine)
+            return False
+        merged, conflict = merge3(mine, base, live)
+        if not conflict:
+            write_text(path, merged)
+            write_text(pend, merged)
+            NOTES.append(f"issue #{num.group(1)} は、読んだ後に他のセッションが書き換えていた。その変更を本文ファイルに自動で取り込んで書く（3 方向のマージ。衝突なし）")
+            return False
+        # 衝突に見えても、いまの本文で足された行がすべて自分の本文にあり、消された行が自分の本文に無ければ、
+        # 他の変更はすでに取り込まれている（自分の前回の書き換えの上に直した場合など）。そのまま通す
+        bl, ll, ml = norm(base).split("\n"), norm(live).split("\n"), set(norm(mine).split("\n"))
+        added = [l for l in ll if l not in set(bl) and l.strip()]
+        removed = [l for l in bl if l not in set(ll) and l.strip()]
+        if all(l in ml for l in added) and not any(l in ml for l in removed):
+            write_text(sp, live)
+            write_text(pend, mine)
+            return False
+        diff = "\n".join(difflib.unified_diff(norm(base).split("\n"), norm(live).split("\n"), "読んだ時点", "いま", n=0, lineterm=""))
+        if len(diff) > 4000:
+            diff = diff[:4000] + "\n…（以下略）"
+        deny(
+            f"issue #{num.group(1)} の本文が、読んだ後に他のセッションに書き換えられ、自分の直しと同じ行がぶつかった。このまま書くと、その変更が消える。"
+            f"下の差分（読んだ時点 → いま）を `{path}` に取り込んでから再実行する。比べる元は最初に読んだ本文のままなので、読み直しても止まる。取り込めば通る。\n{diff}"
+        )
+        return True
+    base_path = path + ".base"
+    how = f"`gh issue view {num.group(1)}{' --repo ' + repo.group(1) if repo else ''} --json body -q .body > \"{base_path}\"`"
+    how += "（PowerShell では `cmd /c \"…\"` で包む。PowerShell 5.1 の `>` は日本語を化けさせ、UTF-16 で書くため）"
+    if not os.path.exists(base_path):
+        deny(
+            f"issue #{num.group(1)} の本文を書き換える前に、読んだ時点の本文を `{base_path}` に保存すること（{how}）。"
+            "本文を取ったときに保存し、そこから直す。書く直前に、いまの本文と比べて、他のセッションの変更を消していないかを確かめるため"
+            "（複数セッションで切り戻るのを防ぐ。skill issue-review の手順1）。"
+        )
+        return True
+    base = read_text(base_path)
+    pending_path = base_path + ".pending"
+    if norm(live) != norm(base) and os.path.exists(pending_path) and norm(live) == norm(read_text(pending_path)):
+        # 前回通した書き換えが反映されている。それを比較の元にする
+        base = read_text(pending_path)
+        with open(base_path, "w", encoding="utf-8", newline="\n") as dst:
+            dst.write(base)
+    if norm(live) != norm(base):
+        if open(base_path, "rb").read()[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            deny(
+                f"`{base_path}` が UTF-16 で保存されていて、中身が化けている見込み（PowerShell 5.1 の `>` で保存したため）。"
+                f"他のセッションの更新とは限らないが、読んだ時点の本文は失われている。`.base` だけを取り直して再実行しない（他のセッションの変更を消すおそれがある）。"
+                f"いまの本文を {how} で取り直し、その本文に自分の直しを当て直して `{path}` を作り直してから再実行する。"
+            )
+            return True
+        diff = "\n".join(difflib.unified_diff(norm(base).split("\n"), norm(live).split("\n"), "読んだ時点", "いま", n=0, lineterm=""))
+        if len(diff) > 4000:
+            diff = diff[:4000] + "\n…（以下略。全体は、いまの本文を取り直して見る）"
+        deny(
+            f"issue #{num.group(1)} の本文が、読んだ後に変わっている（他のセッションの更新の可能性）。このまま書くと、その変更が消える。"
+            f"下の差分を `{path}` に取り込み、{how} で保存し直してから再実行する。\n{diff}"
+        )
+        return True
+    # 通すときは、書く本文を「反映待ち」として残す。次の比較で、いまの本文と一致すれば反映済みとみなす
+    # （書き換えが断られた・失敗したときに、自分の直しを他人の変更と取り違えないため）
+    try:
+        with open(pending_path, "w", encoding="utf-8", newline="\n") as dst:
+            dst.write(read_text(path))
+    except Exception:
+        pass
+    return False
+
+
 def main() -> int:
     try:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         cmd = data.get("tool_input", {}).get("command", "")
+        cwd = data.get("cwd", "")
+        session = data.get("session_id", "")
+        event = data.get("hook_event_name", "PreToolUse")
     except Exception:
         return 0
+    if event == "PostToolUse":
+        m = re.search(r"(?:--body-file|\s-F)[\s=]+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", cmd)
+        if re.search(r"gh\s+issue\s+edit\b", cmd) and m:
+            p = resolve(m.group(1) or m.group(2) or m.group(3))
+            if not os.path.isabs(p) and cwd:
+                p = os.path.join(cwd, p)
+            after_edit(cmd, p, cwd, session)
+        return 0
+    # gh api で issue の本文を直接書き換えると、比べる仕組みを通らない
+    if re.search(r"gh\s+api\b", cmd) and re.search(r"issues/\d+(?!\d|/comments)", cmd) and \
+            re.search(r"(-X|--method)\s*(PATCH|POST|PUT)", cmd, re.I) and re.search(r"(-f|-F|--field|--raw-field|--input)\s*['\"]?body\b|--input", cmd):
+        return deny("issue の本文を `gh api` で書き換えない。`gh issue edit N --body-file <ファイル>` を使う（他のセッションの変更と突き合わせるため）。")
+    if re.search(r"gh\s+issue\s+view\b", cmd):
+        take_snapshot(cmd, cwd, session)
     pre = []  # 作成前の重複・日本語の --search は issue-dup-guard.py が判定する
     changes_content = re.search(r"gh\s+issue\s+create\b", cmd) or (
         re.search(r"gh\s+issue\s+edit\b", cmd) and re.search(r"--(body|body-file|title)\b|\s-[bFt]\s", cmd)
@@ -38,23 +267,37 @@ def main() -> int:
         if pre:
             emit(pre)
         return 0
-    m = re.search(r"--body-file\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", cmd)
+    is_edit = bool(re.search(r"gh\s+issue\s+edit\b", cmd))
+    if is_edit and re.search(r"--body(?!-file)\b|\s-b\s", cmd):
+        return deny("issue の本文を書き換えるときは `--body`／`-b` でなく `--body-file` を使う（読んだ時点の本文と比べて、他のセッションの変更を消さないため）。")
+    m = re.search(r"(?:--body-file|\s-F)[\s=]+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", cmd)
     if not m:
         emit(pre) if pre else None
         return 0
     path = m.group(1) or m.group(2) or m.group(3)
     if path == "-":
+        if is_edit:
+            return deny("issue の本文を標準入力（`--body-file -`）で書き換えない。ファイルに書いて `--body-file <ファイル>` で渡す（読んだ時点の本文と比べるため）。")
         emit(pre) if pre else None
         return 0
-    path = path.replace("$TEMP", __import__("os").environ.get("TEMP", ""))
+    path = resolve(path)
+    if is_edit and not os.path.isabs(path) and cwd:
+        path = os.path.join(cwd, path)
     try:
-        body = open(path, encoding="utf-8").read()
+        body = read_text(path)
     except Exception:
+        if is_edit:
+            return deny(f"本文のファイル `{path}` を開けないので、書き換えを止めた。絶対パスで渡す。")
         if pre:
             emit(pre)
         return 0
+    # 空の本文で書き換えない（gh issue view の失敗で空のファイルのまま edit が通り、本文が消えた。2026-12-22）
+    if len(body.strip()) < 20:
+        return deny(f"本文のファイル `{path}` が空（{len(body.strip())} 字）なので止めた。`gh issue view` が失敗していないかを確かめ、本文を取り直してから書く。")
+    if is_edit and lock_check(cmd, path, cwd, session):
+        return 0
     dated = re.findall(r"(?m)^#{1,4} .*20\d{2}[-/]\d{1,2}[-/]\d{1,2}", body)
-    msgs = list(pre)
+    msgs = list(pre) + NOTES
     if len(body) > MAX_CHARS:
         msgs.append(f"本文が {len(body)} 字ある（目安 {MAX_CHARS} 字）。完了した作業・測定・テスト結果は doc/ へ退避する")
     if len(dated) > MAX_DATED_HEADINGS:
