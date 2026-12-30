@@ -7,6 +7,7 @@
 - 依頼者に本質的な課題の確認を頼むとき（Stop・AskUserQuestion）：skill essence-check を通していなければ止める
 抜け：会話名に #N が無いセッション、シェルやスクリプトで書くコード、サブエージェントの会話名、issue が読めないとき（クラウドでは gh api で読む。#28）、
 `{owner}/{repo}` のまま書いた gh api や、issue の書き込みと同じ行にある gh api での PR の作成。
+見るのは実行される命令だけ（shell_cmds.py）。知らない命令が混じるコマンドと PowerShell は全体を見るので、例文でも止まる（#29）。
 hook の不具合では止めない。公式：https://code.claude.com/docs/en/hooks
 """
 import json
@@ -17,6 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gh_rest
+from shell_cmds import executed
 
 SKILL = "essence-check"
 STATE = os.environ.get("ESSENCE_STATE") or os.path.join(
@@ -216,13 +218,14 @@ def main():
 
     if tool in ("Bash", "PowerShell"):
         cmd = str(inp.get("command", ""))
-        if re.search(r"gh\s+issue\s+(edit|create)\b|gh\s+api\b[^\n]*issues\b[^\n]*body", cmd):
+        parts = [cmd] if tool == "PowerShell" else executed(cmd)
+        if any(re.search(r"gh\s+issue\s+(edit|create)\b|gh\s+api\b[^\n]*issues\b[^\n]*body", c) for c in parts):
             line = forged(cmd, cwd, entries)
             if line:
                 deny("合意の行の「」の中の言葉が、この会話の依頼者の発言に無い（%s）。依頼者がこの会話で合意していれば、その発言をそのまま「」に入れる。まだなら「未合意」のままにして、依頼者に確かめる。" % line[:80])
             return
-        if not re.search(r"gh\s+pr\s+create\b", cmd):
-            repo = gh_rest.creates(cmd, "pulls")
+        if not any(re.search(r"gh\s+pr\s+create\b", c) for c in parts):
+            repo = next((x for x in (gh_rest.creates(c, "pulls") for c in parts) if x), None)
             if not repo or not gh_rest.is_blocked(repo, cwd):
                 return
         if not number:

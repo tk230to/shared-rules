@@ -12,6 +12,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from shell_cmds import executed
+
 HOME = os.path.join(os.path.expanduser("~"), ".claude")
 STATE = os.environ.get("ISSUE_GATE_STATE") or os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 
@@ -80,9 +83,11 @@ def work_marks(session_id, numbers):
                         if not isinstance(b, dict) or b.get("name") not in ("Bash", "PowerShell"):
                             continue
                         cmd = str((b.get("input") or {}).get("command", ""))
-                        if re.search(r"gh issue edit\s+%s(?!\d)" % n, cmd):
+                        # 書いただけの例文は印に数えない（#29）
+                        parts = [cmd] if b.get("name") == "PowerShell" else executed(cmd)
+                        if any(re.search(r"gh issue edit\s+%s(?!\d)" % n, c) for c in parts):
                             found.setdefault(n, set()).add("issue の書き換え")
-                        if re.search(r"(git commit|gh pr create)", cmd) and re.search(ref, cmd):
+                        if any(re.search(r"(git commit|gh pr create)", c) for c in parts) and re.search(ref, cmd):
                             found.setdefault(n, set()).add("commit・PR")
                         if re.search(r"worktree add\s+\S*(?<!\d)%s(?!\d)" % n, cmd):
                             found.setdefault(n, set()).add("worktree")

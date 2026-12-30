@@ -6,10 +6,14 @@ main への push に点検の印（# shared-reviewed）が無ければ止める�
 hook の不具合では止めない。公式：https://code.claude.com/docs/en/hooks
 """
 import json
+import os
 import re
 import shlex
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from shell_cmds import without_heredocs
 
 MAIN = ("main", "master")
 
@@ -92,6 +96,8 @@ def main() -> int:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         cmd = data.get("tool_input", {}).get("command", "")
         cwd = data.get("cwd", "") or ""
+        if data.get("tool_name") != "PowerShell":
+            cmd = without_heredocs(cmd)  # ファイルに書く文の中の例文では止めない（#29）
         if "# shared-reviewed" in cmd or not check(cmd, cwd):
             return 0
     except Exception:

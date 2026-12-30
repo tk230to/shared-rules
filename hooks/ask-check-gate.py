@@ -12,6 +12,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from shell_cmds import without_heredocs
+
 SKILL = "ask-check"
 STATE = os.environ.get("ASK_CHECK_STATE") or os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 
@@ -58,6 +61,8 @@ def writes_ask(name, inp):
     if name in ("Bash", "PowerShell"):
         # シェルで送信文・工程表を書き換えたもの（auto mode では Bash での書き換えを勧めるため）
         cmd = str(inp.get("command", ""))
+        if name == "Bash":
+            cmd = without_heredocs(cmd)  # 別のファイルに書く文の中の名前は数えない（#29）
         hits = [m.group(0) for m in re.finditer(r"[^\s\"'<>|;&]+", cmd) if ASK_PATH.search(m.group(0))]
         return bool(hits) and bool(BASH_WRITE.search(cmd))
     return False

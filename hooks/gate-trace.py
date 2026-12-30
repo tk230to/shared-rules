@@ -15,6 +15,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from shell_cmds import executed
+
 STATE = os.environ.get("GATE_TRACE_STATE") or os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 FETCH = re.compile(r"(?<![\w-])(curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr)(?![\w-])")
 LABELS = ("裏取り・前提・問い直し", "定石", "相手目線", "重複・既存")
@@ -71,8 +74,11 @@ def changed(span):
             if b.get("type") != "tool_use":
                 continue
             name, inp = b.get("name", ""), b.get("input") or {}
-            if name in ("Bash", "PowerShell") and CHANGE_CMD.search(str(inp.get("command", ""))):
-                return True
+            if name in ("Bash", "PowerShell"):
+                cmd = str(inp.get("command", ""))
+                # 書いただけの例文は数えない（#29）
+                if CHANGE_CMD.search(cmd) and (name == "PowerShell" or any(CHANGE_CMD.search(c) for c in executed(cmd))):
+                    return True
             if CHANGE_TOOLS.search(name) and "scratchpad" not in str(inp.get("file_path", "")):
                 return True
     return False

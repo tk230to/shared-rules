@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gh_rest
+from shell_cmds import commands
 
 THRESHOLD = 0.5  # 新しい件名の 2-gram（IDF で重み付け）のうち、既存の件名＋本文冒頭に含まれる割合
 HEAD = 1500  # 本文の冒頭（要望・目的）だけを見る
@@ -65,23 +66,34 @@ def main() -> int:
         cmd, cwd = data.get("tool_input", {}).get("command", ""), data.get("cwd", "")
     except Exception:
         return 0
-    head = r"(?:^|[;&|\n(]\s*)"  # 文字列の中ではなく、コマンドとしての gh だけを見る
-    at = re.search(head + r"gh\s+api\b", cmd)
-    api = gh_rest.creates(cmd[at.start():]) if at else None
-    if api or re.search(head + r"gh\s+issue\s+create\b", cmd):
-        if "# dup-checked:" in cmd:
+    marked = "# dup-checked:" in cmd
+    # 実行される命令だけを1つずつ見る（例文では止めない。#29）。PowerShell は全体を見る
+    pairs = [(cmd, cmd)] if data.get("tool_name") == "PowerShell" else commands(cmd)
+    for seen, plain in pairs:
+        if guard(seen, plain, cwd, marked):
             return 0
+    return 0
+
+
+def guard(seen: str, cmd: str, cwd: str, marked: bool) -> bool:
+    """1つの命令を見る。seen は判定に使う文字列、cmd は件名や検索語を取り出す元の文字列。止めたら True。"""
+    head = r"(?:^|[;&|\n(`]\s*)"  # 文字列の中ではなく、コマンドとしての gh だけを見る
+    at = re.search(head + r"gh\s+api\b", seen)
+    api = gh_rest.creates(seen[at.start():]) if at else None
+    if api or re.search(head + r"gh\s+issue\s+create\b", seen):
+        if marked:
+            return False
         title = arg(cmd, "--title", "-t")
         if api:
             m = re.search(r"""(?:-f|-F|--field|--raw-field)[\s=]+(?:title="([^"]*)"|title='([^']*)'|"title=([^"]*)"|'title=([^']*)'|title=(\S+))""", cmd)
             title = next((x for x in m.groups() if x), "") if m else ""
         g = grams(title)
         if len(g) < 2:
-            return 0
+            return False
         try:
             issues = all_issues(cmd, api or "", cwd, bool(api))
         except Exception:
-            return 0  # 判定できないときは邪魔しない
+            return False  # 判定できないときは邪魔しない
         # よく出る 2-gram（「エラ」「hu」など）ほど軽く数える（IDF）。どの issue にも出る語で一致させないため
         hays = [norm(i["title"] + (i.get("body") or "")[:HEAD]) for i in issues]
         n = len(hays) or 1
@@ -93,28 +105,28 @@ def main() -> int:
             if score >= THRESHOLD:
                 hits.append((score, i))
         if not hits:
-            return 0
+            return False
         hits.sort(key=lambda x: -x[0])
         lines = [f"#{i['number']}（{i['state']}）{i['title']}  一致 {s:.0%}" for s, i in hits[:5]]
         deny("既存の issue に同じ案件の可能性があるものがある。新しく作らず、該当する issue の本文（チェックリスト）に寄せる。"
              "候補: " + " ／ ".join(lines) + "。候補を読んで別の案件と判断したときだけ、コマンドの末尾に `# dup-checked: <別案件の理由>` を付けて再実行する。")
-        return 0
-    m = re.search(head + r"gh\s+issue\s+list\b", cmd)
-    if m and "--search" in cmd:
+        return True
+    m = re.search(head + r"gh\s+issue\s+list\b", seen)
+    if m and "--search" in seen:
         q = arg(cmd, "--search", "-S")
         if not re.search(r"[^\x00-\x7f]", q):
-            return 0
+            return False
         try:
             issues = all_issues(cmd, "", cwd)
         except Exception:
-            return 0
+            return False
         words = [w for w in re.split(r"\s+(?:OR\s+)?|\s*\|\s*", q) if w and w != "OR"]
         found = [i for i in issues if any(w.lower() in (i["title"] + (i.get("body") or "")).lower() for w in words)]
         lines = [f"#{i['number']}（{i['state']}）{i['title']}" for i in found[:30]]
         deny(f"日本語の gh --search は取りこぼすことがあるため、hook が全 {len(issues)} 件を手元で「{' / '.join(words)}」で探した。"
              f"該当 {len(found)} 件: " + (" ／ ".join(lines) if lines else "なし") + "。この結果を検索結果として使う。")
-        return 0
-    return 0
+        return True
+    return False
 
 
 if __name__ == "__main__":

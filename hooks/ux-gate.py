@@ -14,6 +14,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from shell_cmds import executed
+
 SKILL = "ux-check"
 STATE = os.environ.get("UX_GATE_STATE") or os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 
@@ -180,8 +183,9 @@ def main():
     tool, inp = data.get("tool_name"), data.get("tool_input") or {}
     if event == "PreToolUse":
         if tool in ("Bash", "PowerShell"):
-            # 実行する位置の語だけを見る（文字列の中に書いただけのものは止めない）
-            if not re.search(r"(^|[;&|\n]\s*)gh pr merge\b", str(inp.get("command", ""))):
+            # 実行される命令だけを見る（書いただけの例文では止めない。#29）
+            cmd = str(inp.get("command", ""))
+            if not re.search(r"(^|[;&|\n]\s*)gh pr merge\b", cmd if tool == "PowerShell" else "\n".join(executed(cmd))):
                 return
         elif tool != "AskUserQuestion":
             return
