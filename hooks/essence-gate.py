@@ -2,10 +2,11 @@
 
 2026-12-20 依頼者「対策を考える前に、本質的な課題を捉えられているか、ゲートでチェックする仕組みにして欲しいし、私のレビューを通すようにして欲しい」。
 3か所で見る。issue の番号は会話名の #N（PR は、会話名に無ければコマンドの #N）。
-- コードのファイルを書く前・gh pr create の前：issue の本文に合意の行が無ければ止める
+- コードのファイルを書く前・gh pr create（クラウドでは gh api での PR の作成も）の前：issue の本文に合意の行が無ければ止める
 - gh issue edit / create：合意の行を新しく書くときは、「」の中の言葉がこの会話の依頼者の発言にあること
 - 依頼者に本質的な課題の確認を頼むとき（Stop・AskUserQuestion）：skill essence-check を通していなければ止める
-抜け：会話名に #N が無いセッション、シェルやスクリプトで書くコード、サブエージェントの会話名、クラウドで issue が読めないとき。
+抜け：会話名に #N が無いセッション、シェルやスクリプトで書くコード、サブエージェントの会話名、issue が読めないとき（クラウドでは gh api で読む。#28）、
+`{owner}/{repo}` のまま書いた gh api や、issue の書き込みと同じ行にある gh api での PR の作成。
 hook の不具合では止めない。公式：https://code.claude.com/docs/en/hooks
 """
 import json
@@ -13,6 +14,9 @@ import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gh_rest
 
 SKILL = "essence-check"
 STATE = os.environ.get("ESSENCE_STATE") or os.path.join(
@@ -90,7 +94,7 @@ def human_texts(entries, after_topic=True):
     return out
 
 
-def issue_body(number, cwd):
+def issue_body(number, cwd, repo=None):
     fake = os.environ.get("ESSENCE_ISSUE_DIR")
     try:
         if fake:
@@ -98,17 +102,19 @@ def issue_body(number, cwd):
                 return fh.read()
         r = subprocess.run(["gh", "issue", "view", number, "--json", "body", "-q", ".body"],
                            cwd=cwd if cwd and os.path.isdir(cwd) else None, capture_output=True, timeout=20)
+        if gh_rest.blocked(r):
+            return gh_rest.issue(number, repo, cwd)[0]
         return r.stdout.decode("utf-8", "ignore") if r.returncode == 0 else None
     except Exception:
         return None
 
 
-def agreed(number, cwd, session):
+def agreed(number, cwd, session, repo=None):
     """合意（または先に直す理由）が本文にあるか。読めないときは None。一度確かめた番号は覚える。"""
     mark = os.path.join(STATE, "essence-%s-%s" % (re.sub(r"\W", "", session), number))
     if os.path.exists(mark):
         return True
-    body = issue_body(number, cwd)
+    body = issue_body(number, cwd, repo)
     if body is None:
         return None
     ok = bool(AGREED.search(body) or FIX_FIRST.search(body))
@@ -162,7 +168,8 @@ def forged(cmd, cwd, entries):
     if not new:
         return None
     m = re.search(r"gh\s+issue\s+edit\s+(\d+)|issues/(\d+)", cmd)
-    old = (issue_body(m.group(1) or m.group(2), cwd) or "") if m else ""
+    repo = re.search(r"repos/([\w.-]+/[\w.-]+)/issues/|(?:--repo|-R)[\s=]+(\S+)", cmd)
+    old = (issue_body(m.group(1) or m.group(2), cwd, repo and (repo.group(1) or repo.group(2))) or "") if m else ""
     # 「合意」は本質を見せた後の言葉だけ。「先に直す」は、急ぎの指示が先に来るので、会話の全部の言葉と照らす
     said = re.sub(r"\s", "", "\n".join(human_texts(entries)))
     said_any = re.sub(r"\s", "", "\n".join(human_texts(entries, after_topic=False)))
@@ -188,6 +195,7 @@ def main():
     cwd = data.get("cwd", "")
     session = str(data.get("session_id", ""))
     entries = load(data.get("transcript_path", ""))
+    repo = None
     in_title = re.search(r"#(\d+)", title(entries))
     number = in_title.group(1) if in_title else None
 
@@ -214,7 +222,9 @@ def main():
                 deny("合意の行の「」の中の言葉が、この会話の依頼者の発言に無い（%s）。依頼者がこの会話で合意していれば、その発言をそのまま「」に入れる。まだなら「未合意」のままにして、依頼者に確かめる。" % line[:80])
             return
         if not re.search(r"gh\s+pr\s+create\b", cmd):
-            return
+            repo = gh_rest.creates(cmd, "pulls")
+            if not repo or not gh_rest.is_blocked(repo, cwd):
+                return
         if not number:
             m = re.search(r"#(\d+)", cmd)
             number = m.group(1) if m else None
@@ -229,7 +239,7 @@ def main():
     else:
         return
 
-    if number and agreed(number, where, session) is False:
+    if number and agreed(number, where, session, repo) is False:
         deny("#%s は本質的な課題の合意が本文に無い。対策を作る前に、依頼者と合わせること。" % number + HOW)
 
 

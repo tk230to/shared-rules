@@ -4,13 +4,18 @@
   別の案件なら、コマンドの末尾に `# dup-checked: <理由>` を付けて再実行する。
   基準 THRESHOLD=0.5 は、150件に11通りの件名を当てて決めた（拾いすぎ寄り）。見直すときは同じやり方で測り直す。
 - 日本語の --search：取りこぼすことがあるので、全件を手元で探して結果を返す。
+- クラウド（gh issue が 403）では、gh api での作成も同じに判定する（#28）。
 判定できないときは邪魔しない。
 """
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gh_rest
 
 THRESHOLD = 0.5  # 新しい件名の 2-gram（IDF で重み付け）のうち、既存の件名＋本文冒頭に含まれる割合
 HEAD = 1500  # 本文の冒頭（要望・目的）だけを見る
@@ -40,30 +45,41 @@ def arg(cmd: str, *names: str) -> str:
     return ""
 
 
-def all_issues(cmd: str) -> list:
-    repo = arg(cmd, "--repo", "-R")
+def all_issues(cmd: str, repo: str = "", cwd: str = "", rest_only: bool = False) -> list:
+    """rest_only は、gh issue が使える環境では空を返す（PC での gh api の動きを変えないため）。"""
+    repo = repo or arg(cmd, "--repo", "-R")
     c = ["gh", "issue", "list", "--state", "all", "--limit", "5000", "--json", "number,title,state,body"]
     if repo:
         c += ["--repo", repo]
     r = subprocess.run(c, capture_output=True, timeout=40)
+    if gh_rest.blocked(r):
+        return gh_rest.issues(repo, cwd)
+    if rest_only:
+        return []
     return json.loads(r.stdout.decode("utf-8"))
 
 
 def main() -> int:
     try:
-        cmd = json.loads(sys.stdin.buffer.read().decode("utf-8")).get("tool_input", {}).get("command", "")
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        cmd, cwd = data.get("tool_input", {}).get("command", ""), data.get("cwd", "")
     except Exception:
         return 0
     head = r"(?:^|[;&|\n(]\s*)"  # 文字列の中ではなく、コマンドとしての gh だけを見る
-    if re.search(head + r"gh\s+issue\s+create\b", cmd):
+    at = re.search(head + r"gh\s+api\b", cmd)
+    api = gh_rest.creates(cmd[at.start():]) if at else None
+    if api or re.search(head + r"gh\s+issue\s+create\b", cmd):
         if "# dup-checked:" in cmd:
             return 0
         title = arg(cmd, "--title", "-t")
+        if api:
+            m = re.search(r"""(?:-f|-F|--field|--raw-field)[\s=]+(?:title="([^"]*)"|title='([^']*)'|"title=([^"]*)"|'title=([^']*)'|title=(\S+))""", cmd)
+            title = next((x for x in m.groups() if x), "") if m else ""
         g = grams(title)
         if len(g) < 2:
             return 0
         try:
-            issues = all_issues(cmd)
+            issues = all_issues(cmd, api or "", cwd, bool(api))
         except Exception:
             return 0  # 判定できないときは邪魔しない
         # よく出る 2-gram（「エラ」「hu」など）ほど軽く数える（IDF）。どの issue にも出る語で一致させないため
@@ -89,7 +105,7 @@ def main() -> int:
         if not re.search(r"[^\x00-\x7f]", q):
             return 0
         try:
-            issues = all_issues(cmd)
+            issues = all_issues(cmd, "", cwd)
         except Exception:
             return 0
         words = [w for w in re.split(r"\s+(?:OR\s+)?|\s*\|\s*", q) if w and w != "OR"]

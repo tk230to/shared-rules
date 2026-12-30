@@ -4,6 +4,7 @@
 複数のセッションが同じ issue を書き換え、古い本文で上書きして切り戻るのを防ぐ（2026-12-18 依頼者指示）。
 見るのは実行される命令だけ。ファイルに書く文・コメントの文・検索語・コミットの説明の中の例文では止めない（#26）。
 抜け：知らない命令（python・bash など）が混じるコマンドと PowerShell は全体を見るので、例文でも止まる。
+クラウド（gh issue が 403）では、issue を gh api で読み、決まった形の gh api での本文の更新を、同じ突き合わせを通して許す（#28）。
 """
 import difflib
 import json
@@ -12,6 +13,10 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gh_rest
+
+REST = False  # gh issue が使えず、gh api で読んだか
 MAX_CHARS = 30000
 HINT = "issue を書き換えていないのに止まったときは、例文がコマンドに入っている。その文を Write でファイルに書くか、python・bash などの命令と分けて実行する。"
 MAX_DATED_HEADINGS = 3
@@ -39,6 +44,8 @@ def read_text(path: str) -> str:
 
 def norm(s: str) -> str:
     s = s.replace("\ufeff", "")
+    if REST:
+        s = gh_rest.strip_footer(s.replace("\r\n", "\n"))
     return "\n".join(line.rstrip() for line in s.replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
 
 
@@ -59,10 +66,16 @@ SNAP_ROOT = os.path.join(os.path.expanduser("~"), ".claude", "issue-snapshots")
 
 def gh_issue(num: str, repo, cwd: str):
     """いまの本文と URL を返す（取れなければ例外）。"""
+    global REST
+    if REST:
+        return gh_rest.issue(num, repo, cwd)
     args = ["gh", "issue", "view", num, "--json", "body,url"]
     if repo:
         args += ["--repo", repo]
     r = subprocess.run(args, cwd=cwd or None, capture_output=True, timeout=20)
+    if gh_rest.blocked(r):
+        REST = True
+        return gh_rest.issue(num, repo, cwd)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.decode("utf-8", "replace")[:300])
     d = json.loads(r.stdout.decode("utf-8"))
@@ -96,20 +109,53 @@ def take_snapshot(cmd: str, cwd: str, session: str) -> None:
             write_text(sp, live)
 
 
-def after_edit(cmd: str, path: str, cwd: str, session: str) -> None:
-    """書き換えが反映されたら、控えをいまの本文に進める（PostToolUse）。反映されていなければ動かさない。"""
+def take_snapshot_api(parts, cwd: str, session: str) -> None:
+    """クラウドで、gh api で本文を読む前に控える。gh issue が使える環境では何もしない。"""
+    for c in parts:
+        if re.search(r"(?:-X|--method)[\s=]*(?:PATCH|POST|PUT|DELETE)", c, re.I):
+            continue
+        for repo, num in gh_rest.READ.findall(c):
+            try:
+                live, url = gh_issue(num, repo, cwd)
+            except Exception:
+                continue
+            if not REST:
+                return
+            sp = snap_path(session, url)
+            if not os.path.exists(sp):
+                write_text(sp, live)
+
+
+def target(cmd: str):
+    """書き換える issue の (番号, リポジトリ)。無ければ None。"""
+    up = gh_rest.update(cmd)
+    if up:
+        return up[1], up[0]
     num = re.search(r"gh\s+issue\s+edit\s+(?:\S*/issues/)?#?(\d+)", cmd)
-    if not num:
-        return
     repo = re.search(r"(?:--repo|-R)[\s=]+(\S+)", cmd)
+    return (num.group(1), repo.group(1) if repo else None) if num else None
+
+
+def after_edit(cmd: str, path: str, cwd: str, session: str) -> None:
+    """書き換えが反映されたら、控えをいまの本文に進める（PostToolUse）。反映されていなければ動かさない。
+    クラウドでは、反映を確かめられなかったことを知らせる。"""
+    t = target(cmd)
+    if not t:
+        return
+    same = False
     try:
-        live, url = gh_issue(num.group(1), repo.group(1) if repo else None, cwd)
-        if norm(live) == norm(read_text(path)):
+        live, url = gh_issue(t[0], t[1], cwd)
+        same = norm(live) == norm(read_text(path))
+        if same:
             write_text(snap_path(session, url), live)
             if os.path.exists(path + ".base"):
                 write_text(path + ".base", live)
     except Exception:
         pass
+    if REST and not same:
+        text = f"issue #{t[0]} を読み直したが、書いた本文と同じと確かめられなかった。`gh api repos/{t[1]}/issues/{t[0]} --jq .body` で読み、反映されたかを確かめる。"
+        out = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}
+        sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
 
 
 def merge3(mine: str, base: str, theirs: str):
@@ -130,14 +176,14 @@ def lock_check(cmd: str, path: str, cwd: str, session: str = "") -> bool:
     """止めたら True を返す。
     比べる元は、このセッションが最初に読んだ本文（控え）。無ければ <本文ファイル>.base。
     他のセッションの変更があれば 3 方向で合わせ、衝突が無ければ本文ファイルに書き戻して通す。衝突すれば止める。"""
-    num = re.search(r"gh\s+issue\s+edit\s+(?:\S*/issues/)?#?(\d+)", cmd)
-    if not num:
+    t = target(cmd)
+    if not t:
         return False
-    repo = re.search(r"(?:--repo|-R)[\s=]+(\S+)", cmd)
+    num, repo = t
     try:
-        live, url = gh_issue(num.group(1), repo.group(1) if repo else None, cwd)
+        live, url = gh_issue(num, repo, cwd)
     except Exception as e:
-        deny(f"issue #{num.group(1)} のいまの本文を取れなかったので、書き換えを止めた（{e}）。取れる状態で再実行する。")
+        deny(f"issue #{num} のいまの本文を取れなかったので、書き換えを止めた（{e}）。取れる状態で再実行する。")
         return True
     sp = snap_path(session, url)
     if os.path.exists(sp):
@@ -168,7 +214,7 @@ def lock_check(cmd: str, path: str, cwd: str, session: str = "") -> bool:
         if not conflict:
             write_text(path, merged)
             write_text(pend, merged)
-            NOTES.append(f"issue #{num.group(1)} は、読んだ後に他のセッションが書き換えていた。その変更を本文ファイルに自動で取り込んで書く（3 方向のマージ。衝突なし）")
+            NOTES.append(f"issue #{num} は、読んだ後に他のセッションが書き換えていた。その変更を本文ファイルに自動で取り込んで書く（3 方向のマージ。衝突なし）")
             return False
         # 衝突に見えても、いまの本文で足された行がすべて自分の本文にあり、消された行が自分の本文に無ければ、
         # 他の変更はすでに取り込まれている（自分の前回の書き換えの上に直した場合など）。そのまま通す
@@ -183,17 +229,19 @@ def lock_check(cmd: str, path: str, cwd: str, session: str = "") -> bool:
         if len(diff) > 4000:
             diff = diff[:4000] + "\n…（以下略）"
         deny(
-            f"issue #{num.group(1)} の本文が、読んだ後に他のセッションに書き換えられ、自分の直しと同じ行がぶつかった。このまま書くと、その変更が消える。"
+            f"issue #{num} の本文が、読んだ後に他のセッションに書き換えられ、自分の直しと同じ行がぶつかった。このまま書くと、その変更が消える。"
             f"下の差分（読んだ時点 → いま）を `{path}` に取り込んでから再実行する。比べる元は最初に読んだ本文のままなので、読み直しても止まる。取り込めば通る。\n{diff}"
         )
         return True
     base_path = path + ".base"
-    how = f"`gh issue view {num.group(1)}{' --repo ' + repo.group(1) if repo else ''} --json body -q .body > \"{base_path}\"`"
+    how = f"`gh issue view {num}{' --repo ' + repo if repo else ''} --json body -q .body > \"{base_path}\"`"
     how += "（PowerShell では `cmd /c \"…\"` で包む。PowerShell 5.1 の `>` は日本語を化けさせ、UTF-16 で書くため）"
+    if REST:
+        how = f"`gh api repos/{gh_rest.repo_of(repo, cwd)}/issues/{num} --jq .body > \"{base_path}\"`"
     if not os.path.exists(base_path):
         deny(
-            f"issue #{num.group(1)} の本文を書き換える前に、読んだ時点の本文を `{base_path}` に保存すること（{how}）。"
-            "本文を取ったときに保存し、そこから直す。書く直前に、いまの本文と比べて、他のセッションの変更を消していないかを確かめるため"
+            f"issue #{num} の本文を書き換える前に、読んだ時点の本文を `{base_path}` に保存すること（{how}）。"
+            "本文を取ったときに保存し、そこから直す。直した後にいま保存するなら、`.base` と本文ファイルを比べ、自分が直していないのに違う所を本文ファイルに取り込む。書く直前に、いまの本文と比べて、他のセッションの変更を消していないかを確かめるため"
             "（複数セッションで切り戻るのを防ぐ。skill issue-review の手順1）。"
         )
         return True
@@ -216,7 +264,7 @@ def lock_check(cmd: str, path: str, cwd: str, session: str = "") -> bool:
         if len(diff) > 4000:
             diff = diff[:4000] + "\n…（以下略。全体は、いまの本文を取り直して見る）"
         deny(
-            f"issue #{num.group(1)} の本文が、読んだ後に変わっている（他のセッションの更新の可能性）。このまま書くと、その変更が消える。"
+            f"issue #{num} の本文が、読んだ後に変わっている（他のセッションの更新の可能性）。このまま書くと、その変更が消える。"
             f"下の差分を `{path}` に取り込み、{how} で保存し直してから再実行する。\n{diff}"
         )
         return True
@@ -387,6 +435,11 @@ def main() -> int:
     except Exception:
         return 0
     if event == "PostToolUse":
+        up = gh_rest.update(cmd)
+        if up:
+            p = resolve(up[2])
+            after_edit(cmd, p if os.path.isabs(p) or not cwd else os.path.join(cwd, p), cwd, session)
+            return 0
         m = re.search(r"(?:--body-file|\s-F)[\s=]+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", cmd)
         if re.search(r"gh\s+issue\s+edit\b", cmd) and m:
             p = resolve(m.group(1) or m.group(2) or m.group(3))
@@ -397,16 +450,32 @@ def main() -> int:
     reviewed = "# issue-reviewed" in cmd
     # PowerShell は引用の決まりが違うので、全体を見る
     parts = [cmd] if data.get("tool_name") == "PowerShell" else executed(cmd)
-    cmd = "\n".join(parts)
+    raw, cmd = cmd, "\n".join(parts)
     # gh api で issue の本文を直接書き換えると、比べる仕組みを通らない
     if any(re.search(r"gh\s+api\b", c) and re.search(r"issues/\d+(?!\d|/comments)", c) and
            re.search(r"(-X|--method)[\s=]*(PATCH|POST|PUT)", c, re.I) and
            re.search(r"(-f|-F|--field|--raw-field|--input)[\s=]*['\"]?body\b|--input", c) for c in parts):
-        return deny("issue の本文を `gh api` で書き換えない。`gh issue edit N --body-file <ファイル>` を使う（他のセッションの変更と突き合わせるため）。" + HINT)
+        up = gh_rest.update(raw)
+        repo = re.search(r"repos/([\w.-]+/[\w.-]+)/issues/", cmd)
+        if not gh_rest.is_blocked(up[0] if up else repo and repo.group(1), cwd):
+            return deny("issue の本文を `gh api` で書き換えない。`gh issue edit N --body-file <ファイル>` を使う（他のセッションの変更と突き合わせるため）。" + HINT)
+        if not up:
+            return deny("この環境では gh issue が使えないので、本文は次の形の1行だけで書き換える（他のセッションの変更と突き合わせるため。ほかの命令と混ぜない）："
+                        "`gh api -X PATCH repos/<owner>/<repo>/issues/<番号> -F body=@<本文ファイルの絶対パス> --jq .html_url # issue-reviewed`。"
+                        "印は skill issue-review の項目を当ててから付ける。作成やコメントで止まったときは、番号つきの issue を読む命令と分けて実行する。" + HINT)
+        cmd = raw
     if re.search(r"gh\s+issue\s+view\b", cmd):
         take_snapshot(cmd, cwd, session)
+    take_snapshot_api(parts, cwd, session)
+    api_edit = gh_rest.update(cmd)
+    made = next((x for x in map(gh_rest.creates, parts) if x), None)
+    api_create = bool(made) and gh_rest.is_blocked(made, cwd)
+    # 件名だけの変更（クラウド）。PC の gh issue edit --title と同じく印を求める
+    named = next((m.group(1) for m in (re.search(r"gh\s+api\b.*repos/([\w.-]+/[\w.-]+)/issues/\d+(?![\w/])", c, re.S) for c in parts
+                                       if re.search(r"(?:-X|--method)[\s=]*PATCH", c, re.I) and re.search(r"(?:-f|-F|field)[\s=]*['\"]?title\b", c)) if m), None)
+    api_title = bool(named) and gh_rest.is_blocked(named, cwd)
     pre = []  # 作成前の重複・日本語の --search は issue-dup-guard.py が判定する
-    changes_content = re.search(r"gh\s+issue\s+create\b", cmd) or (
+    changes_content = api_create or api_title or re.search(r"gh\s+issue\s+create\b", cmd) or (
         re.search(r"gh\s+issue\s+edit\b", cmd) and re.search(r"--(body|body-file|title)\b|\s-[bFt]\s", cmd)
     )
     if changes_content and not reviewed:
@@ -418,18 +487,20 @@ def main() -> int:
         out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
         sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
         return 0
-    if not re.search(r"gh\s+issue\s+(edit|create)\b", cmd):
+    if not api_edit and not api_create and not re.search(r"gh\s+issue\s+(edit|create)\b", cmd):
         if pre:
             emit(pre)
         return 0
-    is_edit = bool(re.search(r"gh\s+issue\s+edit\b", cmd))
+    is_edit = bool(api_edit or re.search(r"gh\s+issue\s+edit\b", cmd))
     if is_edit and re.search(r"--body(?!-file)\b|\s-b\s", cmd):
         return deny("issue の本文を書き換えるときは `--body`／`-b` でなく `--body-file` を使う（読んだ時点の本文と比べて、他のセッションの変更を消さないため）。")
     m = re.search(r"(?:--body-file|\s-F)[\s=]+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", cmd)
-    if not m:
+    if api_create:
+        m = re.search(r"""-F[\s=]+(?:"body=@([^"]+)"|'body=@([^']+)'|body=@["']?([^\s"']+))""", raw)
+    if not m and not api_edit:
         emit(pre) if pre else None
         return 0
-    path = m.group(1) or m.group(2) or m.group(3)
+    path = api_edit[2] if api_edit else m.group(1) or m.group(2) or m.group(3)
     if path == "-":
         if is_edit:
             return deny("issue の本文を標準入力（`--body-file -`）で書き換えない。ファイルに書いて `--body-file <ファイル>` で渡す（読んだ時点の本文と比べるため）。")
