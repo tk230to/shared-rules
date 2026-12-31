@@ -4,7 +4,10 @@
 - PostToolUse(Write)：下書きを書いた直後に、Stop の点検（コマンドのもの）を下書きに対して動かし、直す所をまとめて返す。
   照合役（agent）2本は hooks.json の PostToolUse から、同じ下書きに対して動く
 - Stop：下書きを通していない返答だけを止める（下書きが無い／最後の下書きが点検で止まったまま／出した文が下書きと違う）
+役割：前提の点検は、出す前の下書きで行う（共通の決まり8節。判断か変更のある返答は長さによらず、事実だけの返答も200字以上なら書く）。Stop は出た返答を消せないので、点検を通っていない判断・変更だけを拾う最後の網にする。
 対象外：短くて判断も変更も無い返答、裏の作業を待つ返答。下書きを3回書いても通らなければ止めない。
+下書きが無くても、勧め・判断の言葉も変更も無い返答は、長さによらず Stop で止めない（出た後に止めると、同じ答えがもう1通出るだけのため。#35）。Stop のほかの点検は、出した返答にそのまま動く。
+抜け：判断を言葉で見分けるので、決まった語（gate-trace の JUDGE と、ここの ADVICE）を使わない勧めは、下書きを書かずに出すと照合役を通らない。
 Stop で止めるのは1回の発言につき2回まで。hook の不具合では止めない。
 公式：https://code.claude.com/docs/en/hooks
 """
@@ -23,6 +26,12 @@ STATE = os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.pat
 GATES = ("ask-wait-gate", "gate-trace", "ux-gate", "ask-check-gate", "prompt-check-gate", "essence-gate", "conclusion-gate")
 DRAFT = re.compile(r"\.reply\.md$", re.I)
 SHORT = 200  # これより短く、判断も変更も無い返答は下書き無しでよい
+# 勧め・判断・指示の言い方（gate-trace の JUDGE に無いもの。下書きの要否だけに使う）
+# 「このまま使って構いません」は、最初の返答に写す同期の知らせ（sync.py）の文なので数えない
+ADVICE = re.compile(
+    r"最適|最善|ベストです|安全です|べき|(ほう|方)が(よ|良|い)い|(の|と)が(よ|良)い|(案|形|方式|方針)に(し|決め)ま(す|した)"
+    r"|問題(は)?(ありません|ない)|(?<!このまま使って)(構いません|かまいません)|(?<!確かめて)(?<!教えて)(?<!知らせて)ください|しましょう"
+    r"|原因は|が原因|順(番)?(で|に)進め|必要(が|は)(あ|な)")
 SAME = 0.97  # 写し間違いの1〜2語は同じ文とみなす
 TRIES = 3
 
@@ -104,10 +113,13 @@ def on_stop(data):
         return
     gt = trace()
     entries = gt.load(data["transcript_path"])
-    if len(reply) < SHORT and not gt.JUDGE.search(reply) and not gt.changed(entries[gt.turn_start(entries):]):
+    judged = gt.JUDGE.search(reply) or ADVICE.search(reply) or gt.changed(entries[gt.turn_start(entries):])
+    if len(reply) < SHORT and not judged:
         return
     found, stopped, uuid = drafts(data["transcript_path"])
     if not found:
+        if not judged:
+            return
         why = "返答の下書きを書かずに出した"
     elif not same(found[-1][1], reply):
         why = "出した返答が、最後の下書きと違う"

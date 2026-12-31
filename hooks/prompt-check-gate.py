@@ -9,7 +9,7 @@
      （ファイル名かプロンプトの話が出る。Stop は、依頼者の最後の発言より後に書いた場合も）
   b. 依頼がプロンプト・指示文の下書きの話で、直近2回の依頼者の発言より後に通った点検が無い
 通ったと数えるのは、skill prompt-check の呼び出しの結果で、args か「点検したファイル」の行にそのファイル（親フォルダ名まで）があるものだけ。
-抜け：サブエージェントが書いたファイル、git apply・cp で差し替えたファイル、AI 向けと分からない名前で一覧にも無いファイル、
+抜け：サブエージェントが書いたファイル、git apply・cp・mv で差し替えたファイル、AI 向けと分からない名前で一覧にも無いファイル、
 /clear より前に書いたファイル、英語だけの指示文、対象の語もファイル名も出さない依頼。
 依頼者が /common:prompt-check と打った点検や、サブエージェントに読ませた点検は数えない（skill の呼び出しだけを数える）。
 同じ発言の中で同じ対象を2回点検し、最後が「再点検」なら、判定によらず止めない（チェック役は2回まで＝共通の決まり7節。残った×は依頼者に見せて決めてもらう）。
@@ -29,6 +29,8 @@ STATE = os.environ.get("PROMPT_CHECK_STATE") or os.path.join(
     os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 
 # AI に渡す文が入るファイル（どのリポジトリでも）。作業の記録・メモ・点検の跡は除く
+# 試験用の置き場は scratchpad と pc-sim-<番号>（作業用フォルダの CLAUDE.md は読み込まれないので、PC の模擬に使う）だけ。
+# そこから本物の場所へ写す・移すときは、写す先のファイルとして prompt-check を通す（cp・mv は上の抜けのとおり、この hook では見えない）
 AI_PATH = re.compile(
     r"(prompt|プロンプト|指示文)[^/]*\.(md|txt|py|ts|js|json|java)$"
     r"|(^|/)(SKILL|CLAUDE|AGENTS)\.md$"
@@ -36,7 +38,7 @@ AI_PATH = re.compile(
     r"|(^|/)rules/[^/]+\.md$"
     r"|(^|/)reminder\.txt$"
     r"|(^|/)hooks/hooks\.json$", re.I)
-EXCLUDE = re.compile(r"(^|/)(gates|memory|scratchpad|node_modules|prompt-audit|scripts|tests)/|(^|/)MEMORY\.md$|(^|/)hooks/[^/]+\.py$|(^|/)prompt-files\.txt$", re.I)
+EXCLUDE = re.compile(r"(^|/)(gates|memory|scratchpad|node_modules|prompt-audit|scripts|tests|pc-sim-(?:\d+|\$\$))/|(^|/)MEMORY\.md$|(^|/)hooks/[^/]+\.py$|(^|/)prompt-files\.txt$", re.I)
 JP = re.compile(r"[ぁ-んァ-ヶ一-龥]")
 # シェルでの書き込み先（読むだけのコマンドにファイル名が出ても数えない）
 SHELL_TARGET = re.compile(r"(?:(?<![0-9&=-])>>?|\btee(?:\s+-a)?|Set-Content|Out-File|Add-Content)\s*(?:-(?:Path|LiteralPath|FilePath)\s+)?[\"']?([^\s\"'<>|;&()]+)")
@@ -114,6 +116,19 @@ ASSIGN = re.compile(r"\b(\w+)\s*=\s*(?:pathlib\.)?(?:Path\(\s*)?" + Q)
 QUOTED_PATH = re.compile(r"[\"']([^\"'\n]+\.\w+)[\"']")
 
 
+SHELL_VAR = re.compile(r"(?:^|[\s;&(])(\w+)=[\"']?([^\s\"';&|()`]+)(?=[\s\"';&|)]|$)")
+
+
+def expand(text, cmd):
+    """同じコマンドの中で1回だけ決めた変数を当てはめる（$S/CLAUDE.md が試験用の置き場かを見分けるため）。2回決めた変数は、どちらか言い切れないので残す。"""
+    cmd = HEREDOC.sub(r"\1", cmd)
+    names = re.findall(r"\b(\w+)\+?=", cmd)
+    known = {n: v for n, v in SHELL_VAR.findall(cmd) if names.count(n) == 1}
+    for _ in range(3):  # 変数の中の変数まで
+        text = re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda m: known.get(m.group(1), m.group(0)), text)
+    return text
+
+
 def script_targets(cmd):
     paths = [x for m in LITERAL_WRITE.findall(cmd) for x in m if x]
     assigned = dict(ASSIGN.findall(cmd))
@@ -143,7 +158,7 @@ def written_ai_files(name, inp, cwd, cache):
         for seg in SED_I.findall(cmd):
             paths += TOKEN.findall(seg)
         paths += script_targets(cmd)
-        return [x for x in paths if is_ai_file(x, cwd, cache)]
+        return [x for x in (expand(p, cmd) for p in paths) if is_ai_file(x, cwd, cache)]
     return []
 
 
