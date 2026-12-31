@@ -12,6 +12,7 @@
 抜け：サブエージェントが書いたファイル、git apply・cp で差し替えたファイル、AI 向けと分からない名前で一覧にも無いファイル、
 /clear より前に書いたファイル、英語だけの指示文、対象の語もファイル名も出さない依頼。
 依頼者が /common:prompt-check と打った点検や、サブエージェントに読ませた点検は数えない（skill の呼び出しだけを数える）。
+同じ発言の中で同じ対象を2回点検し、最後が「再点検」なら、判定によらず止めない（チェック役は2回まで＝共通の決まり7節。残った×は依頼者に見せて決めてもらう）。
 止めるのは1回の発言につき Stop・PreToolUse それぞれ3回まで。hook の不具合では止めない。
 公式：https://code.claude.com/docs/en/hooks
 """
@@ -22,6 +23,8 @@ import subprocess
 import sys
 
 SKILL = "prompt-check"
+RECHECK = re.compile(r"\s*[「【]?再点検")  # 2回目の args の書き出し
+LIMIT = 2  # 1つの対象への点検の上限（共通の決まり7節）
 STATE = os.environ.get("PROMPT_CHECK_STATE") or os.path.join(
     os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 
@@ -158,18 +161,25 @@ def key(path):
     return "/".join(str(path).replace("\\", "/").split("/")[-2:])
 
 
+def used_up(checks):
+    """同じ対象の点検を上限まで使ったか。文だけの下書きは対象の名前が無いので、最後が「再点検」であることで同じ対象とみなす。"""
+    return len(checks) >= LIMIT and checks[-1][1]
+
+
 def scan(entries, cwd):
-    """(未点検のファイル {パス: 書いた位置}, 通った点検の位置, 依頼者の発言の位置の列)."""
-    pending, humans, passes, calls, cache = {}, [], [], {}, {}
+    """(未点検のファイル {パス: 書いた位置}, 通った点検の位置, 依頼者の発言の位置の列, 最後の発言より後に済んだ点検 {呼び出しの id: (対象の文, 再点検か)})."""
+    pending, humans, passes, calls, cache, done = {}, [], [], {}, {}, {}
     n = 0
 
     def result(call_id, text):
         at, args = calls[call_id]
         v = verdict(text)
+        # 結果の全文は読まない（重複を探した範囲に名前が出ただけで通るため）
+        seen = "\n".join([args] + [ln for ln in text.splitlines() if "点検したファイル" in ln]).replace("\\", "/")
+        if v and (not humans or at > humans[-1]):  # 前の発言で始めた点検が遅れて届いても数えない
+            done[call_id] = (seen, RECHECK.match(args) is not None)  # 結果が2通り届いても1回と数える
         if v == "通す":
             passes.append(at)
-            # 結果の全文は読まない（重複を探した範囲に名前が出ただけで通るため）
-            seen = "\n".join([args] + [ln for ln in text.splitlines() if "点検したファイル" in ln]).replace("\\", "/")
             for path, wrote in list(pending.items()):
                 if wrote < at and key(path) in seen:
                     del pending[path]
@@ -177,6 +187,7 @@ def scan(entries, cwd):
     for o in entries:
         if o["type"] == "user" and (o.get("origin") or {}).get("kind") == "human":
             humans.append(n + 1)
+            done.clear()
         for b in blocks(o):
             n += 1
             t = b.get("type")
@@ -195,12 +206,12 @@ def scan(entries, cwd):
                 for call_id in calls:
                     if call_id and "<tool-use-id>%s</tool-use-id>" % call_id in b["text"]:
                         result(call_id, b["text"])
-    return pending, passes, humans
+    return pending, passes, humans, done
 
 
 HOW = (
     "Skill ツールで skill「prompt-check」を呼ぶ（args：点検する文のファイルのパス（フォルダ名から）と行、または全文。その文を読む AI は誰で、何をさせるか）。"
-    "表の×を直して呼び直し、最後の行が「通す」になってから依頼する。"
+    "表の×を直して呼び直し、最後の行が「通す」になってから依頼する。2回点検しても残った×は、直す案を添えて依頼者に決めてもらう。"
     "点検する AI 向けの文が無いのに止まった場合は、その旨を依頼者への返答に書く。"
 )
 
@@ -223,13 +234,14 @@ def main():
                     break
         if not REQUEST.search(said):
             return
-    pending, passes, humans = scan(entries, data.get("cwd"))
+    pending, passes, humans, done = scan(entries, data.get("cwd"))
     last = humans[-1] if humans else 0
     topic = bool(TOPIC.search(said))
     related = [p for p, at in pending.items()
                if base(p) in said or topic or (event == "Stop" and at > last)]
+    related = [p for p in related if not used_up([c for c in done.values() if key(p) in c[0]])]
     since = humans[-2] if len(humans) > 1 else 0
-    draft = not pending and topic and (event == "PreToolUse" or bool(REQUEST.search(said))) and not any(x > since for x in passes)
+    draft = not pending and topic and (event == "PreToolUse" or bool(REQUEST.search(said))) and not any(x > since for x in passes) and not used_up(list(done.values()))
     if not (related or draft):
         return
     why = ("%s を直したあと、1文ずつの点検が通っていない" % "、".join(sorted({key(p) for p in related})) if related
