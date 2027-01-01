@@ -68,7 +68,7 @@
         ]
       },
       {
-        "matcher": "AskUserQuestion|Bash|PowerShell|Write|Edit|NotebookEdit",
+        "matcher": "AskUserQuestion|Bash|PowerShell",
         "hooks": [
           {
             "type": "command",

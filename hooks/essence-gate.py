@@ -1,12 +1,12 @@
-"""issue の対策を作る前に、本質的な課題を依頼者と合わせる。
+"""本質的な課題の合意を、依頼者の言葉どおりに残す。
 
 2026-12-20 依頼者「対策を考える前に、本質的な課題を捉えられているか、ゲートでチェックする仕組みにして欲しいし、私のレビューを通すようにして欲しい」。
-3か所で見る。issue の番号は会話名の #N（PR は、会話名に無ければコマンドの #N）。
-- コードのファイルを書く前・gh pr create（クラウドでは gh api での PR の作成も）の前：issue の本文に合意の行が無ければ止める
+2か所で見る。issue の番号は会話名の #N。
 - gh issue edit / create：合意の行を新しく書くときは、「」の中の言葉がこの会話の依頼者の発言にあること
-- 依頼者に本質的な課題の確認を頼むとき（Stop・AskUserQuestion）：skill essence-check を通していなければ止める
-抜け：会話名に #N が無いセッション、シェルやスクリプトで書くコード、サブエージェントの会話名、issue が読めないとき（クラウドでは gh api で読む。#28）、
-`{owner}/{repo}` のまま書いた gh api や、issue の書き込みと同じ行にある gh api での PR の作成。
+- 依頼者に本質的な課題の確認を頼むとき（返答の下書き・AskUserQuestion）：skill essence-check を通していなければ止める
+合意が無い issue のコードの編集と PR の作成は、止めない（2026-12-31 依頼者「4つを満たせば進める」、#38）。
+小さい直しかどうかは機械では見分けられず、止めると小さい直しまで待つため。合意を待つかは共通の決まり「任せる範囲」で決め、main へのマージは承認を得る。
+抜け：会話名に #N が無いセッション、issue が読めないとき（クラウドでは gh api で読む。#28）。
 見るのは実行される命令だけ（shell_cmds.py）。知らない命令が混じるコマンドと PowerShell は全体を見るので、例文でも止まる（#29）。
 hook の不具合では止めない。公式：https://code.claude.com/docs/en/hooks
 """
@@ -27,18 +27,11 @@ STATE = os.environ.get("ESSENCE_STATE") or os.path.join(
 AGREED = re.compile(
     r"^\s*(?:[-*>]\s*)?合意：\s*20\d\d-\d\d-\d\d|本質[^\n（]{0,10}（20\d\d-\d\d-\d\d[^）\n]{0,12}(?<!未)合意）", re.M)
 FIX_FIRST = re.compile(r"^\s*(?:[-*>]\s*)?先に直す：\s*\S", re.M)
-CODE = re.compile(r"\.(java|kt|ts|tsx|js|jsx|mjs|py|swift|go|rb|php|sql|tf|yml|yaml|sh|ps1|gradle|html|css|vue)$", re.I)
-NOT_CODE = re.compile(r"(^|/)(\.claude|scratchpad|docs|memory|gates|node_modules)/", re.I)
 TOPIC = re.compile(r"本質(的な|の)課題")
 REQUEST = re.compile(
     r"レビュー(待ち|して|を(お願い|依頼)|お願い|ください)|(確認|承認|合意)(待ち|(して|を)?(ください|お願い))"
     r"|これで(よい|良い|いい|よろしい|合って)|合っていますか")
 
-HOW = ("次の順で進める。\n"
-       "1. issue の本文の「本質的な課題」の章に「直接的な課題 → その奥 → 本質（〜べきなのに、できない）」を書く\n"
-       "2. skill essence-check を通して依頼者に見せる\n"
-       "3. 合意をもらったら、本文に「合意：YYYY-MM-DD 氏名「依頼者の言葉の原文」」の行を書く\n"
-       "本番の不具合や締切で先に直すと依頼者が言ったときは、本文に「先に直す：理由「依頼者の言葉の原文」」の行を書けば進める。")
 
 def load(path):
     out = []
@@ -197,7 +190,6 @@ def main():
     cwd = data.get("cwd", "")
     session = str(data.get("session_id", ""))
     entries = load(data.get("transcript_path", ""))
-    repo = None
     in_title = re.search(r"#(\d+)", title(entries))
     number = in_title.group(1) if in_title else None
 
@@ -223,27 +215,6 @@ def main():
             line = forged(cmd, cwd, entries)
             if line:
                 deny("合意の行の「」の中の言葉が、この会話の依頼者の発言に無い（%s）。依頼者がこの会話で合意していれば、その発言をそのまま「」に入れる。まだなら「未合意」のままにして、依頼者に確かめる。" % line[:80])
-            return
-        if not any(re.search(r"gh\s+pr\s+create\b", c) for c in parts):
-            repo = next((x for x in (gh_rest.creates(c, "pulls") for c in parts) if x), None)
-            if not repo or not gh_rest.is_blocked(repo, cwd):
-                return
-        if not number:
-            m = re.search(r"#(\d+)", cmd)
-            number = m.group(1) if m else None
-        where = cwd
-    elif tool in ("Write", "Edit", "NotebookEdit"):
-        path = str(inp.get("file_path") or inp.get("notebook_path") or "").replace("\\", "/")
-        if not CODE.search(path) or NOT_CODE.search(path):
-            return
-        where = os.path.dirname(path)
-        while where and not os.path.isdir(where) and os.path.dirname(where) != where:
-            where = os.path.dirname(where)
-    else:
-        return
-
-    if number and agreed(number, where, session, repo) is False:
-        deny("#%s は本質的な課題の合意が本文に無い。対策を作る前に、依頼者と合わせること。" % number + HOW)
 
 
 if __name__ == "__main__":
