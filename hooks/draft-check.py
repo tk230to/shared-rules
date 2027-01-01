@@ -22,6 +22,9 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import draft_seen  # noqa: E402
+
 STATE = os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 GATES = ("ask-wait-gate", "gate-trace", "ux-gate", "ask-check-gate", "prompt-check-gate", "essence-gate", "conclusion-gate")
 DRAFT = re.compile(r"\.reply\.md$", re.I)
@@ -32,10 +35,12 @@ ADVICE = re.compile(
     r"最適|最善|ベストです|安全です|べき|(ほう|方)が(よ|良|い)い|(の|と)が(よ|良)い|(案|形|方式|方針)に(し|決め)ま(す|した)"
     r"|問題(は)?(ありません|ない)|(?<!このまま使って)(構いません|かまいません)|(?<!確かめて)(?<!教えて)(?<!知らせて)ください|しましょう"
     r"|原因は|が原因|順(番)?(で|に)進め|必要(が|は)(あ|な)")
+FOUND = "返答の下書きに直す所がある（まだ依頼者には出ていない）。"
 SAME = 0.97  # 写し間違いの1〜2語は同じ文とみなす
 TRIES = 3
 
 HOW = (
+    "前の返答かダイアログで届けて答えを待っている質問は、中身が同じなら全文を書かず、■結論の次の行に「質問は前の返答のとおり」と書く（同じ質問が2回届くのを防ぐため）。中身が変わった質問は、新しい質問として聞く（ダイアログが使えるならダイアログだけ、使えないなら本文に全文）。"
     "次に出す返答（共通の決まり8節の、返答を出した後に差し戻されたときの短い形）を、先に Write ツールで作業用フォルダ（スクラッチパッド。無ければ一時フォルダ）の「<好きな名前>.reply.md」に書く。"
     "書いた直後に点検が動く。指摘が来たら同じファイルを Write で全文書き直し、指摘が無くなったら、その文をそのまま返答に出す。3回書いても指摘が残るときは、3回目の文をそのまま出す。"
 )
@@ -52,6 +57,7 @@ def run_gate(name, payload, state):
     # 回数の上限は Stop 用なので、下書きでは毎回まっさらな置き場で数える
     env = {k: v for k, v in os.environ.items() if not re.search(r"(GATE|CHECK|TRACE)_STATE$", k)}
     env["CLAUDE_PLUGIN_DATA"] = state
+    env["REPLY_DRAFT_CHECK"] = "1"
     r = subprocess.run([sys.executable, "-I", os.path.join(HERE, name + ".py")], input=payload, capture_output=True, env=env, timeout=40)
     try:
         out = json.loads(r.stdout.decode("utf-8"))
@@ -69,9 +75,11 @@ def on_draft(data):
         payload.pop(k, None)
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(len(GATES)) as pool:
-        found = [x for x in pool.map(lambda g: run_gate(g, raw, os.path.join(tmp, g)), GATES) if x]
+        hits = {g: x for g, x in zip(GATES, pool.map(lambda g: run_gate(g, raw, os.path.join(tmp, g)), GATES)) if x}
+    draft_seen.save(data.get("session_id"), data.get("tool_use_id"), str(inp.get("content", "")), hits)
+    found = list(hits.values())
     if found:
-        say({"decision": "block", "reason": "返答の下書きに直す所がある（まだ依頼者には出ていない）。下の指摘を直し、同じファイルを Write ツールで全文書き直す（Edit では点検が動かない）。直すことを知らせる文は、依頼者に出さない。\n" + "\n".join("- " + x for x in found)})
+        say({"decision": "block", "reason": FOUND + "下の指摘を直し、同じファイルを Write ツールで全文書き直す（Edit では点検が動かない）。直すことを知らせる文は、依頼者に出さない。\n" + "\n".join("- " + x for x in found)})
 
 
 def say(obj):
@@ -79,8 +87,8 @@ def say(obj):
 
 
 def drafts(path):
-    """最後の本物の発言より後に書いた下書き [(呼び出しの id, 中身)] と、点検で止まった呼び出しの id."""
-    found, stopped, uuid = [], set(), None
+    """最後の本物の発言より後に書いた下書き [(呼び出しの id, 中身)] と、点検で止まった呼び出しの {id: [指摘の記録]}."""
+    found, stopped, uuid = [], {}, None
     with open(path, encoding="utf-8", errors="ignore") as fh:
         for line in fh:
             try:
@@ -88,7 +96,7 @@ def drafts(path):
             except ValueError:
                 continue
             if o.get("type") == "user" and (o.get("origin") or {}).get("kind"):
-                found, stopped, uuid = [], set(), o.get("uuid")
+                found, stopped, uuid = [], {}, o.get("uuid")
             elif o.get("type") == "assistant":
                 c = (o.get("message") or {}).get("content")
                 for b in c if isinstance(c, list) else []:
@@ -98,13 +106,19 @@ def drafts(path):
             elif o.get("type") == "attachment":
                 a = o.get("attachment") or {}
                 if a.get("type") == "hook_blocking_error" and a.get("hookEvent") == "PostToolUse":
-                    stopped.add(a.get("toolUseID"))
+                    stopped.setdefault(a.get("toolUseID"), []).append(json.dumps(a, ensure_ascii=False))
     return found, stopped, uuid
 
 
 def same(a, b):
     a, b = re.sub(r"\s+", "", a), re.sub(r"\s+", "", b)
     return a == b or difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= SAME
+
+
+def only_once(data, notes):
+    """下書きの指摘が、返答の後に繰り返さない点検（draft_seen.once）のものだけか。照合役（agent）などの指摘が1つでもあれば偽."""
+    hits = draft_seen.found_for(data)
+    return bool(hits) and all(draft_seen.once(g, r) for g, r in hits.items()) and all(FOUND in n for n in notes)
 
 
 def on_stop(data):
@@ -123,7 +137,7 @@ def on_stop(data):
         why = "返答の下書きを書かずに出した"
     elif not same(found[-1][1], reply):
         why = "出した返答が、最後の下書きと違う"
-    elif found[-1][0] in stopped and len(found) < TRIES:
+    elif found[-1][0] in stopped and len(found) < TRIES and not only_once(data, stopped[found[-1][0]]):
         why = "最後の下書きに、直していない指摘が残っている"
     else:
         return

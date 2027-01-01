@@ -16,6 +16,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import draft_seen  # noqa: E402
 from shell_cmds import executed
 
 STATE = os.environ.get("GATE_TRACE_STATE") or os.path.join(os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
@@ -165,7 +166,7 @@ def shape(reply):
     短い返答（状態の行だけ等）も対象. 見るのは last_assistant_message（その発言の最後の文）だけ."""
     if not reply.strip():
         return []
-    return [] if reply.lstrip().startswith("■結論") else ["返答が「■結論」で始まっていない"]
+    return [] if reply.lstrip().startswith("■結論") else [draft_seen.SHAPE]
 
 
 def main():
@@ -181,6 +182,9 @@ def main():
         bad += problems(reply, entries, gate_file_text(data, entries, start))
     if not bad:
         return
+    reason = "返答の形が足りない：%s。%s" % ("、".join(bad), FORMAT)
+    if draft_seen.already(data, "gate-trace", reason):
+        return
     key = "%s-%s" % (data.get("session_id"), entries[start].get("uuid") if entries else "")
     counter = os.path.join(STATE, "gate-trace-" + re.sub(r"[^\w-]", "", key))
     count = 0
@@ -193,7 +197,7 @@ def main():
     os.makedirs(STATE, exist_ok=True)
     with open(counter, "w") as fh:
         fh.write(str(count + 1))
-    print(json.dumps({"decision": "block", "reason": "返答の形が足りない：%s。%s" % ("、".join(bad), FORMAT)}))
+    print(json.dumps({"decision": "block", "reason": reason}))
 
 
 if __name__ == "__main__":
