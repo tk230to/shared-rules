@@ -181,8 +181,27 @@ def used_up(checks):
     return len(checks) >= LIMIT and checks[-1][1]
 
 
+def target(args, listed):
+    """点検の対象として挙げた文。args の対象の1文（続く箇条書きを含む）と、結果の「点検したファイル」の行。照らす先として後ろに出た名前は入れない（#38 Lv.3）。"""
+    m = re.search(r"対象\s*(?:（[^）]*）\s*)?(?:は|[：:])", args)
+    text = args[m.end():] if m else re.sub(r"^\s*[「【]?再点検[^。：:\n]*[。：:]?", "", args)
+    m = re.match(r"\s*[^。\n]*(?:\n\s*(?:[-・*]|\d+[.)])[^\n]*)*", text)
+    return (m.group(0) + "\n" + listed).replace("\\", "/")
+
+
+def file_used_up(checks):
+    """このファイルを対象にした点検を、上限まで使ったか。「通す」が出るか、上限の後に新しい点検を始めたら、数え直す。
+    通った後の書き込みは、残った×の直しではなく、新しい変更だから。上限の後の書き込みが、×の直しか新しい変更かは見分けられない。"""
+    cycle = []
+    for c in checks:
+        if used_up(cycle) and not c[1]:
+            cycle = []
+        cycle = [] if c[2] else cycle + [c]
+    return used_up(cycle)
+
+
 def scan(entries, cwd):
-    """(未点検のファイル {パス: 書いた位置}, 通った点検の位置, 依頼者の発言の位置の列, 最後の発言より後に済んだ点検 {呼び出しの id: (対象の文, 再点検か)})."""
+    """(未点検のファイル {パス: 書いた位置}, 通った点検の位置, 依頼者の発言の位置の列, 最後の発言より後に済んだ点検 {呼び出しの id: (対象の文, 再点検か, 通ったか)})."""
     pending, humans, passes, calls, cache, done = {}, [], [], {}, {}, {}
     n = 0
 
@@ -190,9 +209,10 @@ def scan(entries, cwd):
         at, args = calls[call_id]
         v = verdict(text)
         # 結果の全文は読まない（重複を探した範囲に名前が出ただけで通るため）
-        seen = "\n".join([args] + [ln for ln in text.splitlines() if "点検したファイル" in ln]).replace("\\", "/")
+        listed = "\n".join(ln for ln in text.splitlines() if "点検したファイル" in ln)
+        seen = target(args, listed)
         if v and (not humans or at > humans[-1]):  # 前の発言で始めた点検が遅れて届いても数えない
-            done[call_id] = (seen, RECHECK.match(args) is not None)  # 結果が2通り届いても1回と数える
+            done[call_id] = (seen, RECHECK.match(args) is not None, v == "通す")  # 結果が2通り届いても1回と数える
         if v == "通す":
             passes.append(at)
             for path, wrote in list(pending.items()):
@@ -254,7 +274,7 @@ def main():
     topic = bool(TOPIC.search(said))
     related = [p for p, at in pending.items()
                if base(p) in said or topic or (event == "Stop" and at > last)]
-    related = [p for p in related if not used_up([c for c in done.values() if key(p) in c[0]])]
+    related = [p for p in related if not file_used_up([c for c in done.values() if key(p) in c[0]])]
     since = humans[-2] if len(humans) > 1 else 0
     draft = not pending and topic and (event == "PreToolUse" or bool(REQUEST.search(said))) and not any(x > since for x in passes) and not used_up(list(done.values()))
     if not (related or draft):
