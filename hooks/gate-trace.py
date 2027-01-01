@@ -183,8 +183,6 @@ def main():
     if not bad:
         return
     reason = "返答の形が足りない：%s。%s" % ("、".join(bad), FORMAT)
-    if draft_seen.already(data, "gate-trace", reason):
-        return
     key = "%s-%s" % (data.get("session_id"), entries[start].get("uuid") if entries else "")
     counter = os.path.join(STATE, "gate-trace-" + re.sub(r"[^\w-]", "", key))
     count = 0

@@ -9,9 +9,6 @@ import os
 import re
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import draft_seen  # noqa: E402
-
 STATE = os.environ.get("CONCLUSION_GATE_STATE") or os.path.join(
     os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
 BANNED = re.compile(
@@ -61,8 +58,6 @@ def main():
         "「■結論」に、依頼者に要らない経過（「%s」）が書かれている。結論は、依頼者が頼んだこと・聞いたことへの答え"
         "（見せてと言われたら、見せる物そのもの。最新を撮り直し、相対パスのリンクで示す）と、次に判断・行動するのに要ることだけにする。"
         "点検・型チェック・ビルドの通過、差し戻しの経過は詳細に 1 行まで。書き直して出し直す。" % hit.group(0))
-    if draft_seen.already(data, "conclusion-gate", reason):
-        return
     key = human_key(data["transcript_path"])
     counter = os.path.join(STATE, "conclusion-gate-" + re.sub(r"[^\w-]", "", "%s-%s" % (data.get("session_id"), key)))
     count = 0

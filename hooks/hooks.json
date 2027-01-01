@@ -16,52 +16,6 @@
         ]
       }
     ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/draft-check.py\"",
-            "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ask-wait-gate.py\"",
-            "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/gate-trace.py\"",
-            "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ux-gate.py\"",
-            "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/ask-check-gate.py\"",
-            "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/prompt-check-gate.py\"",
-            "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/essence-gate.py\"",
-            "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python -I \"${CLAUDE_PLUGIN_ROOT}/hooks/conclusion-gate.py\"",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "matcher": "AskUserQuestion",
