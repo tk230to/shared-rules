@@ -14,7 +14,8 @@ LOCK_STALE = 120  # 秒。fetch と merge の時間切れ（15 秒ずつ）よ�
 
 
 def git(*args, timeout=5):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    # GIT_OPTIONAL_LOCKS=0：見るだけの git status が index.lock を取り、別のセッションの取り込みを失敗させるのを防ぐ（12本同時で 10/672 → 0/612）
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     if "GIT_SSH_COMMAND" not in env:
         env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o ConnectTimeout=10"
     r = subprocess.run(["git", "-C", ROOT] + list(args), capture_output=True, timeout=timeout, env=env)

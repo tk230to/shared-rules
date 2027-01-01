@@ -1,8 +1,7 @@
-"""会話の記録から、質問が依頼者に届いたかを読む（#40）。ask-gate・ask-wait-gate・gate-trace が使う."""
+"""会話の記録から、質問が依頼者に届いたかを読む（#40）。ask-gate・ask-wait-gate が使う."""
 import json
 import re
 
-SHAPE = "返答が「■結論」で始まっていない"
 WAIT = re.compile(r"■状態：[^\n]*(あなた|依頼者)の回答待ち|返事待ち：")
 
 

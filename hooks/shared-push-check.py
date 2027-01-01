@@ -103,7 +103,7 @@ def main() -> int:
     except Exception:
         return 0
     reason = (
-        "共有リポジトリ（claude-common）の main へ入れる前に、ブランチで直し、skill check-gate の4行と ux-check（直した後の実ファイルで「判定：通す」）を通し、"
+        "共有リポジトリ（claude-common）の main へ入れる前に、ブランチで直し、skill check-gate の4項目と ux-check（直した後の実ファイルで「判定：通す」）を通し、"
         "変更が実ファイルに入ったことを grep などで確かめること。済んだら、コマンドの末尾に `# shared-reviewed` を付けて再実行する。"
     )
     out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
