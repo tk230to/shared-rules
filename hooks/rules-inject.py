@@ -29,7 +29,7 @@ def main():
     except OSError:
         return 0
     out = {"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                  "additionalContext": "【共通の決まり（プラグイン common が差し込んだ。全体用 CLAUDE.md から読んでいない環境用）】\n" + text}}
+                                  "additionalContext": "【共通の決まり（プラグイン common が差し込んだ）】\n" + text}}
     sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
     return 0
 
