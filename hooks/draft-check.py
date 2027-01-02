@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-GATES = ("ask-wait-gate", "ux-gate", "ask-check-gate", "prompt-check-gate", "essence-gate")
+GATES = ("ask-wait-gate",)
 DRAFT = re.compile(r"\.reply\.md$", re.I)
 FOUND = "返答の下書きに直す所がある（まだ依頼者には出ていない）。"
 

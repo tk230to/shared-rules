@@ -1,7 +1,8 @@
 """共有リポジトリ（claude-common）の main へ push する前に点検する（PreToolUse）。
-共通の決まり・skill・hook を直したのに、ゲートと ux-check を通す前に main へ入れた（#101 の反省）。
+共通の決まり・skill・hook を、確かめる前に main へ入れた（#101 の反省）。
 main への push に点検の印（# shared-reviewed）が無ければ止める。ブランチへの push・他リポジトリの push・push でない操作は止めない。
-印は、①ブランチで直した ②ゲートと ux-check を、直した後の実ファイルで通した ③変更が実ファイルに入ったことを確かめた、の後にだけ付ける。
+印は、①ブランチで直した ②直した後の実ファイルで試験を通した ③この push を依頼者が承認した、の後にだけ付ける。
+印は Claude の自己申告で、承認や試験があったことの証明ではない。
 リポジトリは、git -C の行き先、直前の cd の行き先、cwd の順で決める（コマンドの文字列に名前があるだけでは判定しない）。
 hook の不具合では止めない。公式：https://code.claude.com/docs/en/hooks
 """
@@ -103,8 +104,8 @@ def main() -> int:
     except Exception:
         return 0
     reason = (
-        "共有リポジトリ（claude-common）の main へ入れる前に、ブランチで直し、skill check-gate の4項目と ux-check（直した後の実ファイルで「判定：通す」）を通し、"
-        "変更が実ファイルに入ったことを grep などで確かめること。済んだら、コマンドの末尾に `# shared-reviewed` を付けて再実行する。"
+        "共有リポジトリ（claude-common）の main へは、依頼者の承認を得た PR のマージで入れる（直接の push は、クラウドのプラグインに届かないことがある）。"
+        "依頼者がこの直接の push そのものを承認していて、直した後の実ファイルで試験を通したときだけ、コマンドの末尾に `# shared-reviewed` を付けて再実行する。"
     )
     out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
     sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))

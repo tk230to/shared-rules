@@ -1,12 +1,8 @@
-"""本質的な課題の合意を、依頼者の言葉どおりに残す。
+"""issue に合意の行を新しく書くとき、「」の中の言葉が、この会話の依頼者の発言にあるかを照らす（PreToolUse）。
 
-2026-12-20 依頼者「対策を考える前に、本質的な課題を捉えられているか、ゲートでチェックする仕組みにして欲しいし、私のレビューを通すようにして欲しい」。
-2か所で見る。issue の番号は会話名の #N。
-- gh issue edit / create：合意の行を新しく書くときは、「」の中の言葉がこの会話の依頼者の発言にあること
-- 依頼者に本質的な課題の確認を頼むとき（返答の下書き・AskUserQuestion）：skill essence-check を通していなければ止める
-合意が無い issue のコードの編集と PR の作成は、止めない（2026-12-31 依頼者「4つを満たせば進める」、#38）。
-小さい直しかどうかは機械では見分けられず、止めると小さい直しまで待つため。合意を待つかは共通の決まり「任せる範囲」で決め、main へのマージは承認を得る。
-抜け：会話名に #N が無いセッション、issue が読めないとき（クラウドでは gh api で読む。#28）。
+言っていない合意が記録に残ると、その後の承認がすべて狂うため。gh issue edit / create と、gh api での本文の書き込みを見る。
+点検役を呼んだかは見ない（2027-01-02、#38 群4）。合意が無い issue のコードの編集と PR の作成も止めない（2026-12-31、#38）。
+合意を待つかは共通の決まり「任せる範囲」で決め、main へのマージは承認を得る。
 見るのは実行される命令だけ（shell_cmds.py）。知らない命令が混じるコマンドと PowerShell は全体を見るので、例文でも止まる（#29）。
 hook の不具合では止めない。公式：https://code.claude.com/docs/en/hooks
 """
@@ -20,17 +16,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gh_rest
 from shell_cmds import executed
 
-SKILL = "essence-check"
-STATE = os.environ.get("ESSENCE_STATE") or os.path.join(
-    os.environ.get("CLAUDE_PLUGIN_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "hooks"), "state")
-
 AGREED = re.compile(
     r"^\s*(?:[-*>]\s*)?合意：\s*20\d\d-\d\d-\d\d|本質[^\n（]{0,10}（20\d\d-\d\d-\d\d[^）\n]{0,12}(?<!未)合意）", re.M)
 FIX_FIRST = re.compile(r"^\s*(?:[-*>]\s*)?先に直す：\s*\S", re.M)
 TOPIC = re.compile(r"本質(的な|の)課題")
-REQUEST = re.compile(
-    r"レビュー(待ち|して|を(お願い|依頼)|お願い|ください)|(確認|承認|合意)(待ち|(して|を)?(ください|お願い))"
-    r"|これで(よい|良い|いい|よろしい|合って)|合っていますか")
 
 
 def load(path):
@@ -45,15 +34,6 @@ def load(path):
     except OSError:
         pass
     return out
-
-
-def title(entries):
-    found = {}
-    for o in entries:
-        for k in ("customTitle", "agentName", "aiTitle"):
-            if o.get(k):
-                found[k] = str(o[k])
-    return found.get("customTitle") or found.get("agentName") or found.get("aiTitle") or ""
 
 
 def text_of(content):
@@ -104,39 +84,6 @@ def issue_body(number, cwd, repo=None):
         return None
 
 
-def agreed(number, cwd, session, repo=None):
-    """合意（または先に直す理由）が本文にあるか。読めないときは None。一度確かめた番号は覚える。"""
-    mark = os.path.join(STATE, "essence-%s-%s" % (re.sub(r"\W", "", session), number))
-    if os.path.exists(mark):
-        return True
-    body = issue_body(number, cwd, repo)
-    if body is None:
-        return None
-    ok = bool(AGREED.search(body) or FIX_FIRST.search(body))
-    if ok:
-        os.makedirs(STATE, exist_ok=True)
-        open(mark, "w").close()
-    return ok
-
-
-def checked(entries):
-    """essence-check を通したか。2回呼んで通らなければ、依頼者のレビューに回してよい。"""
-    ids, calls = set(), 0
-    for o in entries:
-        content = (o.get("message") or {}).get("content")
-        for b in content if isinstance(content, list) else []:
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "tool_use" and b.get("name") == "Skill" and str((b.get("input") or {}).get("skill", "")).endswith(SKILL):
-                ids.add(b.get("id"))
-                calls += 1
-            elif b.get("type") == "tool_result" and b.get("tool_use_id") in ids:
-                c = b.get("content")
-                if "判定：通す" in (c if isinstance(c, str) else text_of(c)):
-                    return True
-    return calls >= 2
-
-
 def body_of_command(cmd, cwd):
     field = re.search(r"(?:-f|-F|--field|--raw-field)\s+(?:\"body=(.*?)\"|'body=(.*?)'|body=\"(.*?)\"|body='(.*?)'|body=(\S+))", cmd, re.S)
     if field:
@@ -184,32 +131,12 @@ def deny(reason):
 
 def main():
     data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    event = data.get("hook_event_name")
     tool = data.get("tool_name", "")
-    inp = data.get("tool_input") or {}
     cwd = data.get("cwd", "")
-    session = str(data.get("session_id", ""))
     entries = load(data.get("transcript_path", ""))
-    in_title = re.search(r"#(\d+)", title(entries))
-    number = in_title.group(1) if in_title else None
-
-    if event == "Stop" or tool == "AskUserQuestion":
-        reply = data.get("last_assistant_message", "") if event == "Stop" else json.dumps(inp, ensure_ascii=False)
-        if data.get("stop_hook_active") or not number or not TOPIC.search(reply):
-            return
-        if event == "Stop" and not REQUEST.search(reply):
-            return
-        if checked(entries) or agreed(number, cwd, session) is not False:
-            return
-        reason = "本質的な課題を依頼者に確かめる前の点検（essence-check）がまだです。呼んで「判定：通す」にしてください。2回呼んでも通らなければ、残った指摘を添えて依頼者に見せてよい。"
-        if event == "Stop":
-            sys.stdout.buffer.write(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False).encode("utf-8"))
-        else:
-            deny(reason)
-        return
 
     if tool in ("Bash", "PowerShell"):
-        cmd = str(inp.get("command", ""))
+        cmd = str((data.get("tool_input") or {}).get("command", ""))
         parts = [cmd] if tool == "PowerShell" else executed(cmd)
         if any(re.search(r"gh\s+issue\s+(edit|create)\b|gh\s+api\b[^\n]*issues\b[^\n]*body", c) for c in parts):
             line = forged(cmd, cwd, entries)
