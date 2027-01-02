@@ -75,7 +75,8 @@ def issue_body(number, cwd, repo=None):
         if fake:
             with open(os.path.join(fake, number + ".md"), encoding="utf-8") as fh:
                 return fh.read()
-        r = subprocess.run(["gh", "issue", "view", number, "--json", "body", "-q", ".body"],
+        # 指定したリポジトリの本文を読む。指定が無ければ、今いるフォルダのリポジトリ
+        r = subprocess.run(["gh", "issue", "view", number, *(["--repo", repo] if repo else []), "--json", "body", "-q", ".body"],
                            cwd=cwd if cwd and os.path.isdir(cwd) else None, capture_output=True, timeout=20)
         if gh_rest.blocked(r):
             return gh_rest.issue(number, repo, cwd)[0]
@@ -110,7 +111,7 @@ def forged(cmd, cwd, entries):
     if not new:
         return None
     m = re.search(r"gh\s+issue\s+edit\s+(\d+)|issues/(\d+)", cmd)
-    repo = re.search(r"repos/([\w.-]+/[\w.-]+)/issues/|(?:--repo|-R)[\s=]+(\S+)", cmd)
+    repo = re.search(r"(?:repos|github\.com)/([\w.-]+/[\w.-]+)/issues/|(?:--repo|-R)[\s=]+[\"']?([\w./-]+)", cmd)
     old = (issue_body(m.group(1) or m.group(2), cwd, repo and (repo.group(1) or repo.group(2))) or "") if m else ""
     # 「合意」は本質を見せた後の言葉だけ。「先に直す」は、急ぎの指示が先に来るので、会話の全部の言葉と照らす
     said = re.sub(r"\s", "", "\n".join(human_texts(entries)))
